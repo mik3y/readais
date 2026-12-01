@@ -211,3 +211,32 @@ func TestRepairAcrossStuffing(t *testing.T) {
 		}
 	}
 }
+
+func TestOnFlagAndStart(t *testing.T) {
+	data := []byte("some frame data")
+	bits := Encode(data)
+
+	// OnFlag fires at the start flag and again at the end flag.
+	var flags []int
+	var d Deframer
+	pos := 0
+	d.OnFlag = func() { flags = append(flags, pos) }
+	for pos = range bits {
+		d.Push(bits[pos])
+	}
+	if len(flags) != 2 || flags[0] != 31 || flags[1] != len(bits)-1 {
+		t.Errorf("flags seen at %v, want [31 %d]", flags, len(bits)-1)
+	}
+
+	// A decoder told where the flag was, instead of seeing it, gets the
+	// frame all the same.
+	var got []byte
+	started := Deframer{OnFrame: func(f []byte) { got = bytes.Clone(f) }}
+	started.Start()
+	for _, b := range bits[32:] {
+		started.Push(b)
+	}
+	if !bytes.Equal(got, data) {
+		t.Errorf("after Start: got %q", got)
+	}
+}

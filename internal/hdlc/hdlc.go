@@ -53,6 +53,10 @@ type Deframer struct {
 	// it; this is the place to apply any other test of plausibility.
 	// Confidence must be supplied through PushSoft.
 	Repair func(data []byte) bool
+	// OnFlag, if set, is called each time a flag is recognised: the
+	// boundary where one frame ends and the next may begin.
+	OnFlag func()
+
 	// OnRepaired receives frames recovered that way, in place of OnFrame.
 	//
 	// A repaired frame is slightly less certain than one that passed as
@@ -72,6 +76,15 @@ type Deframer struct {
 	raw  []byte
 	conf []float32
 	work []byte
+}
+
+// Start puts the Deframer in the state it has just after a flag, ready to
+// collect a frame. It is for a decoder that learns of a flag by other
+// means than through Push.
+func (d *Deframer) Start() {
+	d.Reset()
+	d.inFrame = true
+	d.raw, d.conf = d.raw[:0], d.conf[:0]
 }
 
 // Reset drops any partial frame, for example when the signal is lost.
@@ -127,6 +140,9 @@ func (d *Deframer) Push(bit byte) {
 		d.inFrame = true
 		d.bits = d.bits[:0]
 		d.raw, d.conf = d.raw[:0], d.conf[:0]
+		if d.OnFlag != nil {
+			d.OnFlag()
+		}
 	case ones == 5:
 		// A stuffed 0: drop it.
 	case d.inFrame:
