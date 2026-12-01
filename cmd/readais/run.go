@@ -127,6 +127,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		defer status.Stop()
 		for {
 			err := in.step(sink.frame)
+			if err == io.EOF && in.flush != nil {
+				in.flush()
+			}
 			sink.flush()
 			if ctx.Err() != nil || err == io.EOF {
 				return nil
@@ -277,6 +280,9 @@ type input struct {
 	device bool // a local RTL-SDR
 	// step reads and decodes one block, calling onFrame for each message.
 	step func(onFrame func(channel byte, data []byte)) error
+	// flush decodes whatever is still held back once the input has ended.
+	// Optional.
+	flush func()
 }
 
 func openInput(cfg *config, stdin io.Reader) (*input, error) {
@@ -309,6 +315,8 @@ func openInput(cfg *config, stdin io.Reader) (*input, error) {
 		return nil, err
 	}
 	in.closer = r
+	rx.AFC = !cfg.noAFC
+	in.flush = rx.Flush
 
 	// About a sixth of a second of samples per block at the default rate.
 	buf := make([]byte, 1<<18)

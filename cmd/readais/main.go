@@ -46,6 +46,7 @@ type config struct {
 	audioFile   string
 	audioLayout string
 	tuner       source.TunerConfig
+	noAFC       bool
 
 	// Output.
 	format     string // "tui", "nmea" or "json"
@@ -81,7 +82,10 @@ Input (default: the first RTL-SDR device):
 
 Tuner (RTL-SDR and rtl_tcp):
   -gain DB             tuner gain in dB, or "auto" (default "auto")
-  -ppm N               frequency correction in parts per million (default 0)
+  -ppm N               frequency correction in parts per million (default 0);
+                       rarely needed, as up to about 50 ppm of tuner error is
+                       measured and corrected automatically
+  -no-afc              turn that automatic frequency correction off
   -sample-rate HZ      IQ sample rate; also describes -iq-file (default 1536000)
 
 Output:
@@ -119,6 +123,7 @@ func parseFlags(args []string, stderr io.Writer) (*config, error) {
 	fs.StringVar(&cfg.audioLayout, "audio-layout", "a", "")
 	fs.StringVar(&gain, "gain", "auto", "")
 	fs.IntVar(&cfg.tuner.PPM, "ppm", 0, "")
+	fs.BoolVar(&cfg.noAFC, "no-afc", false, "")
 	fs.IntVar(&cfg.tuner.SampleRate, "sample-rate", demod.DefaultSampleRate, "")
 	fs.StringVar(&cfg.format, "format", "", "")
 	fs.StringVar(&location, "location", "", "")

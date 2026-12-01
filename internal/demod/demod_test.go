@@ -3,6 +3,7 @@ package demod_test
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 
@@ -37,6 +38,7 @@ func receive(t *testing.T, rate int, iq []byte) []frame {
 		r.ProcessU8(iq[:n])
 		iq = iq[n:]
 	}
+	r.Flush()
 	return got
 }
 
@@ -72,7 +74,8 @@ func TestFrequencyError(t *testing.T) {
 	// A cheap tuner can easily be many parts per million off; 1 ppm is
 	// 162 Hz here. Off-frequency signals come out of the discriminator
 	// shifted up or down, and the slicers have to follow. Each offset gets
-	// one short message and one long one, well spaced.
+	// one short message and one long one, well spaced. Automatic frequency
+	// correction is off, so that this tests the slicers alone.
 	const rate = 288_000
 	for _, errHz := range []float64{-4000, -2500, -1000, -300, 300, 1000, 2500, 4000} {
 		t.Run(fmt.Sprint(errHz), func(t *testing.T) {
@@ -80,8 +83,86 @@ func TestFrequencyError(t *testing.T) {
 			sig.Add(aistest.Burst{Data: msg1, Start: rate / 100, Offset: -25000 + errHz, Amplitude: 0.3})
 			sig.Add(aistest.Burst{Data: msg5, Start: rate / 10, Offset: -25000 + errHz, Amplitude: 0.3})
 			sig.AddNoise(0.01, rand.New(rand.NewSource(2)))
-			expect(t, receive(t, rate, sig.U8()), frame{'A', msg1}, frame{'A', msg5})
+			r, _ := demod.NewReceiver(rate)
+			r.AFC = false
+			var got []frame
+			r.OnFrame = func(ch byte, data []byte) { got = append(got, frame{ch, bytes.Clone(data)}) }
+			r.ProcessU8(sig.U8())
+			expect(t, got, frame{'A', msg1}, frame{'A', msg5})
 		})
+	}
+}
+
+// TestAFC puts every signal far outside what the slicers can follow by
+// themselves, as a tuner 37 ppm off would.
+func TestAFC(t *testing.T) {
+	const rate = 288_000
+	const tunerError = 7500.0
+	sig := aistest.NewSignal(rate, rate/2)
+	var want []frame
+	for i := 0; i < 6; i++ {
+		ch, offset, data := byte('A'), -25000.0, msg1
+		if i%2 == 1 {
+			ch, offset, data = 'B', 25000.0, msg5
+		}
+		sig.Add(aistest.Burst{Data: data, Start: rate/100 + i*rate/14, Offset: offset + tunerError, Amplitude: 0.2})
+		want = append(want, frame{ch, data})
+	}
+	sig.AddNoise(0.01, rand.New(rand.NewSource(6)))
+	iq := sig.U8()
+
+	if r, _ := demod.NewReceiver(rate); true {
+		if _, ok := r.FrequencyError(); ok {
+			t.Error("claims to know the tuner error before hearing anything")
+		}
+	}
+	// Everything decodes, on both channels, including the very first
+	// burst, from which the error has to be measured. How the samples are
+	// divided between calls must make no difference.
+	for _, chunk := range []int{len(iq), 2 * 4099, 2 * 100} {
+		r, err := demod.NewReceiver(rate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []frame
+		r.OnFrame = func(ch byte, data []byte) { got = append(got, frame{ch, bytes.Clone(data)}) }
+		for rest := iq; len(rest) > 0; {
+			n := min(chunk, len(rest))
+			r.ProcessU8(rest[:n])
+			rest = rest[n:]
+		}
+		r.Flush()
+		// The channels are decoded one after the other within a call, so
+		// the order between them depends on the chunking. Compare each
+		// channel's frames separately.
+		for _, ch := range []byte{'A', 'B'} {
+			only := func(all []frame) (out []frame) {
+				for _, f := range all {
+					if f.channel == ch {
+						out = append(out, f)
+					}
+				}
+				return
+			}
+			expect(t, only(got), only(want)...)
+		}
+		if hz, ok := r.FrequencyError(); !ok || math.Abs(hz-tunerError) > 100 {
+			t.Errorf("measured a tuner error of %.0f Hz (known: %v), want %.0f", hz, ok, tunerError)
+		}
+	}
+
+	// Without correction next to none of it is decodable.
+	r, _ := demod.NewReceiver(rate)
+	r.AFC = false
+	var got []frame
+	r.OnFrame = func(ch byte, data []byte) { got = append(got, frame{ch, bytes.Clone(data)}) }
+	r.ProcessU8(iq)
+	r.Flush()
+	if len(got) > 1 {
+		t.Errorf("decoded %d of %d frames without correction; the test is too easy", len(got), len(want))
+	}
+	if _, ok := r.FrequencyError(); ok {
+		t.Error("reports a tuner error with AFC off")
 	}
 }
 
