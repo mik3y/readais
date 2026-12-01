@@ -1,6 +1,6 @@
-# `readis` - a program for reading and feeding AIS data
+# `readais` - a program for reading AIS data
 
-`readais` is a program that decodes AIS data from Software Defined Radio (SDR) sources and outputs AIVDM / AIVDO messages.
+`readais` is a program that decodes AIS data from Software Defined Radio (SDR) sources and outputs AIVDM messages.
 
 It is an alternative to the venerable `rtl_ais`, and a spiritual peer to programs like `readsb`.
 
@@ -17,7 +17,91 @@ I started this project with a few design goals.
 
 `readais` operates either in the foreground (default), or as a daemon which can be connected to over a local or TCP socket.
 
-The program listens to a configurable input device, and streams AIVDM / AIVDO messages through `stdout` (foreground mode only) and over the socket.
+The program listens to a configurable input device, and streams AIVDM messages through `stdout` (foreground mode only) and over the socket. Messages are also available fully decoded, as JSON.
+
+`readais` is a receiver only. It does not feed aggregators itself; feeders connect to its sockets, or read its output, downstream.
+
+## Building
+
+You need Go 1.22 or newer, a C compiler, `pkg-config` and `librtlsdr`:
+
+```
+brew install librtlsdr pkg-config          # macOS
+sudo apt install librtlsdr-dev pkg-config  # Debian, Ubuntu, Raspberry Pi OS
+```
+
+Then:
+
+```
+make build        # or: go build -o readais ./cmd/readais
+```
+
+To build without `librtlsdr`, for example to decode recordings or to use a tuner on another machine through `rtl_tcp`, run `make build-pure`. That binary needs no C compiler and cross-compiles easily, but cannot open an RTL-SDR directly.
+
+## Usage
+
+With an RTL-SDR plugged in, this prints one AIVDM sentence per line:
+
+```
+$ readais
+readais: receiving from RTL-SDR device 0
+!AIVDM,1,1,,A,15MwlV0P00GRUEdCD@0p4OvT0<11,0*71
+!AIVDM,1,1,,B,34`ecn1000GRol0CCkk<DofR0000,0*2E
+```
+
+The tuner is set midway between the two AIS channels (161.975 and 162.025 MHz) and both are decoded at once. Status goes to standard error, so standard output can be piped elsewhere.
+
+Common options:
+
+| Option | Meaning |
+|---|---|
+| `-gain 40.2` | Tuner gain in dB. The default is `auto`. |
+| `-ppm 3` | Correct for the tuner's crystal error, in parts per million. |
+| `-device 1` | Use the second RTL-SDR. |
+| `-format json` | Print decoded messages instead of sentences. |
+| `-listen :10110` | Also serve sentences to any client connecting to TCP port 10110. |
+| `-listen /run/readais.sock` | The same, on a Unix socket. |
+| `-listen-json :10111` | Serve decoded JSON messages. |
+| `-daemon` | Print nothing to standard output; serve sockets only. |
+
+`-listen` and `-listen-json` can each be given several times. `readais -help` lists everything.
+
+A typical daemon, with a quick check that it is working:
+
+```
+readais -daemon -listen :10110 -listen-json /tmp/readais.sock &
+nc localhost 10110
+```
+
+`-daemon` does not detach from the terminal; run it under systemd or similar. A client that stops reading is disconnected once about a thousand messages are waiting for it.
+
+### JSON output
+
+Each line is one message:
+
+```json
+{"time":"2026-12-01T21:15:58.397149763Z","channel":"A","type":1,"mmsi":366998680,"nmea":["!AIVDM,1,1,,A,15MwlV0P00GRUEdCD@0p4OvT0<11,0*71"],"message":{"MessageID":1,"UserID":366998680,"NavigationalStatus":0,"Sog":0,"Longitude":-118.27425666666666,"Latitude":33.75787166666667,"Cog":206.5,"TrueHeading":511,"Timestamp":18}}
+```
+
+(Some fields of `message` are left out above.) The fields inside `message` depend on the message type and are named as in [go-ais](https://github.com/BertoldVdb/go-ais), which does the decoding. `message` is absent when a message passed its checksum but is malformed. `time` is when the message was received; for a recording it is when decoding started.
+
+### Other inputs
+
+| Option | Input |
+|---|---|
+| `-rtl-tcp HOST:PORT` | A tuner on another machine, shared with `rtl_tcp`. |
+| `-iq-file FILE` | Raw 8-bit IQ as recorded by `rtl_sdr`, centred on 162.000 MHz. Give its rate with `-sample-rate`. |
+| `-audio-file FILE` | FM discriminator audio at 48 kHz: a WAV file, or raw 16-bit samples as produced by `rtl_fm`. `-audio-layout` says which AIS channel it holds (`a`, `b`, or `ab` for stereo). |
+
+`-` reads from standard input. To see `readais` decode real signals without any hardware, fetch the sample recordings (see below) and run:
+
+```
+make recordings
+readais -audio-file testdata/recordings/long-beach.x.wav -format json
+readais -audio-file testdata/recordings/helsinki.ab.s16le-48k.raw -audio-layout ab
+```
+
+`-sample-rate` must be a multiple of 48000 that the tuner supports; the default is 1536000.
 
 ## Running tests
 
@@ -39,10 +123,29 @@ This downloads about 150 MB of real off-air recordings from [tpainter/pyAIS](htt
 
 Without `make`, the equivalent commands are `go test ./...` and `go test ./internal/demod -run TestRecordings -v`. The recording tests skip themselves when the files are absent.
 
-## Open questions
+## How it works
 
-* Message output mode: Should we emit ASCII sentences, json/jsonl, protobufs, or some/any combination of these? I have a memory that some more modern ADS-B programs use protobufs; what are the benfits?
-* Is there an existing `go` wrapper for the rtl stuff or do we need to build that too?
+Each stage is a small package under `internal/`, with tests that are meant to be readable as an introduction to that part of AIS.
+
+| Package | Job |
+|---|---|
+| `source` | Gets samples from an RTL-SDR, `rtl_tcp`, or a file. |
+| `dsp` | Filters, frequency shifting, decimation and the FM discriminator. |
+| `demod` | Splits IQ into the two channels and recovers bits from each. |
+| `hdlc` | Finds frames in the bit stream: flags, bit stuffing and the CRC. |
+| `nmea` | Writes a frame as AIVDM sentences. |
+| `decode` | Decodes a frame's fields, using go-ais. |
+| `output` | Serves lines to socket clients. |
+
+The demodulator follows the simple approach of `rtl_ais`: an FM discriminator followed by a bit slicer. Instead of recovering the transmitter's clock, it decodes all five possible sampling phases at once and lets the CRC pick the winner.
+
+## Decisions and future work
+
+* **Output formats.** AIVDM sentences are the baseline because every downstream consumer understands them. JSON gives decoded messages. A protobuf output, as found in the ADS-B world, would add a typed schema and compact encoding, and is deferred until there is a consumer that wants it.
+* **RTL-SDR access.** `readais` links `librtlsdr` directly with cgo, so that a single program does everything. Other SDRs could be added behind the same interface.
+* **Reception quality.** More sophisticated demodulators, as in AIS-catcher, decode noticeably more messages than the discriminator approach used here. The sample recordings give a benchmark to improve against.
+* **Signal metadata.** Signal level and frequency error per message are not reported yet.
+* **Packaging.** There are no release builds, CI or systemd unit yet.
 
 ## License
 
