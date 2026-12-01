@@ -19,7 +19,9 @@ const recordingsDir = "../../testdata/recordings"
 // drop means the decoder got worse, a rise means it got better (update the
 // number).
 var wantFrames = map[string]int{
-	"helsinki.ab.s16le-48k.raw":              395,
+	// Two receivers that mostly hear the same transmissions, so many of
+	// these are one message counted on each side.
+	"helsinki.xx.s16le-48k.raw":              395,
 	"la-lb.x.wav":                            115,
 	"long-beach.x.wav":                       114,
 	"rtlfm-2015-04-19-p45.a.s16le-48k.raw":   22,

@@ -135,7 +135,6 @@ Each line is one message:
 make recordings
 readais -audio-file testdata/recordings/long-beach.x.wav -location 33.74,-118.2
 readais -audio-file testdata/recordings/long-beach.x.wav -format json
-readais -audio-file testdata/recordings/helsinki.ab.s16le-48k.raw -audio-layout ab -format nmea
 ```
 
 `-sample-rate` must be a multiple of 48000 that the tuner supports; the default is 1536000.

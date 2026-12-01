@@ -10,13 +10,13 @@ REC_URL := https://raw.githubusercontent.com/tpainter/pyAIS/a5f7d50324f0b9c90df2
 # Each entry is <local name>=<upstream name>. Local names follow
 # <name>.<channels>.<encoding>:
 #   channels  a | b   mono, AIS channel A (161.975 MHz) or B (162.025 MHz)
-#             ab      stereo, one receiver per side
+#             xx      stereo, two receivers, channels not known
 #             x       mono, channel not known
 #   encoding  s16le-48k.raw   headerless signed 16-bit, 48 kHz
 #             wav             self-describing
 # All of them are FM discriminator audio, not IQ.
 RECORDINGS := \
-	helsinki.ab.s16le-48k.raw=helsinki-210-messages.raw \
+	helsinki.xx.s16le-48k.raw=helsinki-210-messages.raw \
 	long-beach.x.wav=long-beach-160-messages.wav \
 	la-lb.x.wav=_LA_LB_Snippet16_Proc.wav \
 	rtlfm-2015-04-19-p45.a.s16le-48k.raw=2015-04-19-test-161975000-p45-s48k.raw \
