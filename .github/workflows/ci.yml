@@ -17,7 +17,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         # The oldest Go the module supports, and the newest.
-        go: ["1.22", "stable"]
+        go: ["1.26", "stable"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

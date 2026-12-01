@@ -23,7 +23,7 @@ The program listens to a configurable input device, and streams AIVDM messages t
 
 ## Building
 
-You need Go 1.22 or newer, a C compiler, `pkg-config` and `librtlsdr`:
+You need Go 1.26 or newer, a C compiler, `pkg-config` and `librtlsdr`:
 
 ```
 brew install librtlsdr pkg-config          # macOS
