@@ -125,6 +125,34 @@ func (d *Decimator) Process(in []complex64, out []complex64) []complex64 {
 	return out
 }
 
+// Rotator shifts a signal in frequency by multiplying it with a rotating
+// phasor. Unlike Decimator its shift can change while it runs.
+type Rotator struct {
+	phase, step float64
+}
+
+// SetShift sets the shift, as a fraction of the sample rate. A positive
+// shift moves the signal up in frequency.
+func (r *Rotator) SetShift(shift float64) { r.step = 2 * math.Pi * shift }
+
+// Process shifts in, appending the result to out.
+func (r *Rotator) Process(in []complex64, out []complex64) []complex64 {
+	if r.step == 0 {
+		return append(out, in...)
+	}
+	for _, x := range in {
+		s, c := math.Sincos(r.phase)
+		out = append(out, x*complex(float32(c), float32(s)))
+		r.phase += r.step
+		if r.phase > math.Pi {
+			r.phase -= 2 * math.Pi
+		} else if r.phase < -math.Pi {
+			r.phase += 2 * math.Pi
+		}
+	}
+	return out
+}
+
 // Discriminator is a polar FM discriminator. Its output is the phase advance
 // per sample in radians, so a tone at f Hz reads 2*pi*f/sampleRate.
 type Discriminator struct {

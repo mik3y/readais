@@ -119,3 +119,62 @@ func TestDiscriminator(t *testing.T) {
 		}
 	}
 }
+
+func TestFFT(t *testing.T) {
+	const n = 64
+	fft := NewFFT(n)
+
+	// A tone lands in exactly one bin, positive or negative.
+	for _, bin := range []int{0, 5, n - 3} {
+		x := tone(float64(bin)/n, n)
+		fft.Transform(x)
+		for k, v := range x {
+			want := 0.0
+			if k == bin {
+				want = n
+			}
+			if math.Abs(cmplx.Abs(complex128(v))-want) > 1e-3 {
+				t.Errorf("tone in bin %d: bin %d has magnitude %v", bin, k, cmplx.Abs(complex128(v)))
+			}
+		}
+	}
+
+	// Against the definition, on arbitrary input.
+	x := make([]complex64, n)
+	for i := range x {
+		x[i] = complex(float32(math.Sin(float64(i*i))), float32(math.Cos(float64(3*i))))
+	}
+	want := make([]complex128, n)
+	for k := range want {
+		for i, v := range x {
+			want[k] += complex128(v) * cmplx.Rect(1, -2*math.Pi*float64(k*i)/n)
+		}
+	}
+	fft.Transform(x)
+	for k := range want {
+		if cmplx.Abs(complex128(x[k])-want[k]) > 1e-3 {
+			t.Errorf("bin %d: got %v, want %v", k, x[k], want[k])
+		}
+	}
+}
+
+func TestRotator(t *testing.T) {
+	// Shifting a 1 kHz tone by -1 kHz leaves a constant.
+	const rate = 48000.0
+	var r Rotator
+	r.SetShift(-1000 / rate)
+	in := tone(1000/rate, 1000)
+	// In pieces, to check that the phase carries over.
+	out := r.Process(in[:333], nil)
+	out = r.Process(in[333:], out)
+	for i, v := range out {
+		if cmplx.Abs(complex128(v-out[0])) > 1e-3 {
+			t.Fatalf("sample %d is %v, not the constant %v", i, v, out[0])
+		}
+	}
+
+	var still Rotator
+	if got := still.Process(in, nil); len(got) != len(in) || got[7] != in[7] {
+		t.Error("a zero shift changed the signal")
+	}
+}
