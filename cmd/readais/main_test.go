@@ -39,9 +39,9 @@ const testRate = 288_000
 // testIQ is a short capture holding the position report on channel A
 // followed by the static report on channel B.
 func testIQ() []byte {
-	sig := aistest.NewSignal(testRate, testRate/5)
+	sig := aistest.NewSignal(testRate, testRate/2)
 	sig.Add(aistest.Burst{Data: aistest.Dearmor(positionPayload, 0), Start: testRate / 100, Offset: -25000, Amplitude: 0.3})
-	sig.Add(aistest.Burst{Data: aistest.Dearmor(staticPayload, 2), Start: testRate / 10, Offset: +25000, Amplitude: 0.3})
+	sig.Add(aistest.Burst{Data: aistest.Dearmor(staticPayload, 2), Start: testRate * 3 / 10, Offset: +25000, Amplitude: 0.3})
 	sig.AddNoise(0.01, rand.New(rand.NewSource(1)))
 	return sig.U8()
 }

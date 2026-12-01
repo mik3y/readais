@@ -340,6 +340,28 @@ func TestNoiseOnly(t *testing.T) {
 	expect(t, receive(t, rate, sig.U8()))
 }
 
+// TestNoiseOnlyAtLength runs two channel-minutes of noise through the
+// receiver with everything switched on. Noise does occasionally pass the
+// CRC and the length check, more so with error correction; what stops it
+// is that the receiver can tell nothing was being transmitted.
+func TestNoiseOnlyAtLength(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	const rate = 288_000
+	r, _ := demod.NewReceiver(rate)
+	r.OnFrame = func(f demod.Frame) {
+		t.Errorf("decoded a type %d message from noise (repaired: %v, signal %+v)", f.Data[0]>>2, f.Repaired, f.Signal)
+	}
+	rng := rand.New(rand.NewSource(12))
+	for second := 0; second < 60; second++ {
+		sig := aistest.NewSignal(rate, rate)
+		sig.AddNoise(0.1, rng)
+		r.ProcessU8(sig.U8())
+	}
+	r.Flush()
+}
+
 func TestSampleRateValidation(t *testing.T) {
 	for _, rate := range []int{0, 48_000, 250_000, 1_600_000} {
 		if _, err := demod.NewReceiver(rate); err == nil {

@@ -25,7 +25,7 @@ type Frame struct {
 	// Repaired says the message failed its checksum as received and was
 	// recovered by correcting one decision. See Channel.SetRepair.
 	Repaired bool
-	// Signal describes the transmission. It is nil for the first tenth
+	// Signal describes the transmission. It is nil for the first quarter
 	// of a second of a stream, before the noise level is known.
 	Signal *Signal
 }
@@ -135,8 +135,14 @@ func NewReceiver(sampleRate int) (*Receiver, error) {
 		}
 		c.freq.onEstimate = r.tuner.add
 		c.dec.OnFrame = func(data []byte, at Span) {
+			signal := c.measure(at)
+			if signal != nil && signal.SNR() < minSNR(at.Repaired) {
+				// Nothing was being transmitted: the decoders made this
+				// out of noise.
+				return
+			}
 			if r.OnFrame != nil {
-				r.OnFrame(Frame{Channel: name, Data: data, Repaired: at.Repaired, Signal: c.measure(at)})
+				r.OnFrame(Frame{Channel: name, Data: data, Repaired: at.Repaired, Signal: signal})
 			}
 		}
 		r.chans[i] = c
@@ -210,6 +216,23 @@ func (c *iqChannel) measure(at Span) *Signal {
 	}
 }
 
+// minSNR is the weakest signal, in dB over the noise, that a frame is
+// accepted from.
+//
+// A frame can only be decoded from a signal several dB stronger than the
+// noise; nothing real arrives with less. But the decoders work on noise all
+// the time, and now and then noise passes every other test, especially
+// with error correction making several attempts at each failure. Measuring
+// that there was no signal there at all is the one test noise cannot pass.
+// A real capture of an empty channel produced such a frame within two
+// minutes, at 1.3 dB.
+func minSNR(repaired bool) float64 {
+	if repaired {
+		return 5
+	}
+	return 3
+}
+
 func decibels(power float64) float64 {
 	return 10 * math.Log10(math.Max(power, 1e-12))
 }
@@ -223,6 +246,7 @@ func decibels(power float64) float64 {
 type noiseFloor struct {
 	sum     float64
 	n       int
+	seen    int // blocks measured in total, up to noiseMinBlocks
 	blocks  int
 	current float64 // quietest block of the period under way
 	last    float64 // quietest block of the period before
@@ -231,6 +255,10 @@ type noiseFloor struct {
 const (
 	noiseBlock  = AudioRate / 100 // 10 ms: shorter than a transmission
 	noisePeriod = 300             // blocks per period: 3 s
+	// noiseMinBlocks is how many blocks must have been measured before
+	// the quietest of them is taken for the noise level: more than the
+	// longest transmission, so that they cannot all lie inside one.
+	noiseMinBlocks = 15
 )
 
 func (f *noiseFloor) add(sum float64, n int) {
@@ -241,6 +269,7 @@ func (f *noiseFloor) add(sum float64, n int) {
 	}
 	mean := f.sum / float64(f.n)
 	f.sum, f.n = 0, 0
+	f.seen = min(f.seen+1, noiseMinBlocks)
 	if f.blocks == 0 || mean < f.current {
 		f.current = mean
 	}
@@ -249,8 +278,11 @@ func (f *noiseFloor) add(sum float64, n int) {
 	}
 }
 
+// level returns the noise power, or 0 if it is not known yet.
 func (f *noiseFloor) level() float64 {
 	switch {
+	case f.seen < noiseMinBlocks:
+		return 0
 	case f.blocks == 0:
 		return f.last
 	case f.last == 0:
