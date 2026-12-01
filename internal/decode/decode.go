@@ -22,6 +22,11 @@ type Record struct {
 	MMSI uint32 `json:"mmsi"`
 	// NMEA holds the same message as AIVDM sentences.
 	NMEA []string `json:"nmea"`
+	// Repaired is true when the message failed its checksum as received
+	// and was recovered by correcting a single doubtful bit decision.
+	// Such messages are very likely right, but slightly less certain
+	// than the rest.
+	Repaired bool `json:"repaired,omitempty"`
 	// Signal describes the radio signal the message arrived on. It is
 	// absent for messages decoded from audio.
 	Signal *Signal `json:"signal,omitempty"`

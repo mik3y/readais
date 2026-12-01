@@ -139,6 +139,7 @@ Each line is one message:
 | `channel` | `A` (161.975 MHz) or `B` (162.025 MHz). |
 | `type`, `mmsi` | The AIS message type and the sender. |
 | `nmea` | The same message as AIVDM sentences. |
+| `repaired` | Present and `true` when the message failed its checksum as received and was recovered by correcting one doubtful bit. See *How it works*. |
 | `signal.level` | Power of the transmission in dBFS: decibels below the strongest signal the tuner can represent. |
 | `signal.noise` | Power in the channel between transmissions, in dBFS. |
 | `signal.snr` | `level` minus `noise`, in dB. |
@@ -202,6 +203,8 @@ Each stage is a small package under `internal/`, with tests that are meant to be
 | `tui` | Draws the vessel table. |
 
 The demodulator follows the simple approach of `rtl_ais`: an FM discriminator followed by a bit slicer. Instead of recovering the transmitter's clock, it decodes all five possible sampling phases at once, with three ways of setting the slicing threshold, and lets the CRC pick the winner. Frames that pass the CRC must also be the right length for their message type.
+
+When a frame fails its CRC, the decoder looks at the few bit decisions it was least sure of and tries reversing each. If exactly one of those makes the frame valid, it is accepted. On signals at the edge of reception this recovers roughly a third more messages. The cost is a slightly higher chance of a wrong message getting through, since a 16-bit CRC passes one random pattern in 65,536 and repair makes a few tries per failed frame where there was one. JSON output marks such messages `"repaired": true`, and `-no-repair` turns the feature off.
 
 A cheap tuner can be tens of parts per million off frequency, which would put signals partly outside the channel filter. The receiver measures that error from the signals themselves, before decoding them: squaring a GMSK signal turns it into two spectral lines 9600 Hz apart, centred on twice the carrier frequency. The error is then removed ahead of the channel filter.
 

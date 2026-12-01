@@ -252,6 +252,46 @@ func TestWeakSignal(t *testing.T) {
 	}
 }
 
+// TestRepair measures what error correction adds at the edge of reception.
+func TestRepair(t *testing.T) {
+	const rate = 288_000
+	const n = 100
+	slot := rate * 4 / 75
+	sig := aistest.NewSignal(rate, slot*(n+1))
+	for i := 0; i < n; i++ {
+		sig.Add(aistest.Burst{Data: msg1, Start: slot/4 + i*slot, Offset: 25000, Amplitude: 0.05})
+	}
+	// Weaker than TestWeakSignal: about half of these fail their CRC.
+	sig.AddNoise(0.05, rand.New(rand.NewSource(11)))
+	iq := sig.U8()
+
+	count := func(repair bool) (frames, repaired int) {
+		r, _ := demod.NewReceiver(rate)
+		r.SetRepair(repair)
+		r.OnFrame = func(f demod.Frame) {
+			if f.Channel != 'B' || !bytes.Equal(f.Data, msg1) {
+				t.Fatalf("decoded a frame that was never sent (repaired: %v): %x", f.Repaired, f.Data)
+			}
+			frames++
+			if f.Repaired {
+				repaired++
+			}
+		}
+		r.ProcessU8(iq)
+		r.Flush()
+		return
+	}
+	without, none := count(false)
+	with, repaired := count(true)
+	t.Logf("%d of %d decoded without repair, %d with (%d of them repaired)", without, n, with, repaired)
+	if none != 0 {
+		t.Errorf("%d frames marked repaired with repair off", none)
+	}
+	if with < without+n/10 || repaired == 0 {
+		t.Errorf("repair added only %d frames", with-without)
+	}
+}
+
 func TestCorruptedBurstDropped(t *testing.T) {
 	const rate = 288_000
 	sig := aistest.NewSignal(rate, rate/10)

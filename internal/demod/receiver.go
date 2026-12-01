@@ -22,6 +22,9 @@ const (
 type Frame struct {
 	Channel byte // 'A' or 'B'
 	Data    []byte
+	// Repaired says the message failed its checksum as received and was
+	// recovered by correcting one decision. See Channel.SetRepair.
+	Repaired bool
 	// Signal describes the transmission. It is nil for the first tenth
 	// of a second of a stream, before the noise level is known.
 	Signal *Signal
@@ -129,7 +132,7 @@ func NewReceiver(sampleRate int) (*Receiver, error) {
 		c.freq.onEstimate = r.tuner.add
 		c.dec.OnFrame = func(data []byte, at Span) {
 			if r.OnFrame != nil {
-				r.OnFrame(Frame{Channel: name, Data: data, Signal: c.measure(at)})
+				r.OnFrame(Frame{Channel: name, Data: data, Repaired: at.Repaired, Signal: c.measure(at)})
 			}
 		}
 		r.chans[i] = c
@@ -284,6 +287,13 @@ func (r *Receiver) correct(c *iqChannel) []complex64 {
 	}
 	c.held = c.held[:copy(c.held, c.held[done:])]
 	return c.tuned
+}
+
+// SetRepair turns error correction on or off; see Channel.SetRepair.
+func (r *Receiver) SetRepair(on bool) {
+	for _, c := range r.chans {
+		c.dec.SetRepair(on)
+	}
 }
 
 // Noise returns the noise level on each channel in dBFS: the power

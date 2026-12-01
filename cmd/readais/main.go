@@ -47,6 +47,7 @@ type config struct {
 	audioLayout string
 	tuner       source.TunerConfig
 	noAFC       bool
+	noRepair    bool
 
 	// Output.
 	format     string // "tui", "nmea" or "json"
@@ -88,6 +89,13 @@ Tuner (RTL-SDR and rtl_tcp):
   -no-afc              turn that automatic frequency correction off
   -sample-rate HZ      IQ sample rate; also describes -iq-file (default 1536000)
 
+Decoding:
+  -no-repair           do not correct messages that fail their checksum. By
+                       default a failure that one doubtful bit decision
+                       explains is put right, which recovers more weak
+                       messages at a slightly higher risk of a wrong one;
+                       JSON output marks these "repaired"
+
 Output:
   -format FORMAT       "tui" for the full-screen vessel table, "nmea" to print
                        AIVDM sentences, or "json" to print decoded messages,
@@ -124,6 +132,7 @@ func parseFlags(args []string, stderr io.Writer) (*config, error) {
 	fs.StringVar(&gain, "gain", "auto", "")
 	fs.IntVar(&cfg.tuner.PPM, "ppm", 0, "")
 	fs.BoolVar(&cfg.noAFC, "no-afc", false, "")
+	fs.BoolVar(&cfg.noRepair, "no-repair", false, "")
 	fs.IntVar(&cfg.tuner.SampleRate, "sample-rate", demod.DefaultSampleRate, "")
 	fs.StringVar(&cfg.format, "format", "", "")
 	fs.StringVar(&location, "location", "", "")

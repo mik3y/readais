@@ -61,6 +61,11 @@ type Channel struct {
 
 	recent [4]recentFrame
 	next   int
+	// held is a repaired frame waiting to see whether another decoder
+	// produces the same frame without needing repair.
+	held    []byte
+	heldAt  Span
+	heldDue int // sample number at which to stop waiting; 0 if none held
 }
 
 // Span says which samples a frame occupied.
@@ -72,6 +77,9 @@ type Span struct {
 	// units of the input. For a discriminator that is the frequency the
 	// transmission was centred on.
 	Level float32
+	// Repaired says the frame failed its CRC as received and was put
+	// right by error correction.
+	Repaired bool
 }
 
 // phase is a decoder locked to one sampling phase.
@@ -97,11 +105,31 @@ func NewChannel() *Channel {
 	// Each slicer decides a sample that is a different distance behind
 	// the newest one, which is needed to place its frames in the stream.
 	for i := range c.zero {
-		c.zero[i].OnFrame = func(data []byte) { c.frame(data, 0) }
-		c.trail[i].OnFrame = func(data []byte) { c.frame(data, trailDelay) }
-		c.centre[i].OnFrame = func(data []byte) { c.frame(data, midWindow/2) }
+		c.zero[i].OnFrame = func(data []byte) { c.frame(data, 0, false) }
+		c.trail[i].OnFrame = func(data []byte) { c.frame(data, trailDelay, false) }
+		c.centre[i].OnFrame = func(data []byte) { c.frame(data, midWindow/2, false) }
+		c.zero[i].OnRepaired = func(data []byte) { c.frame(data, 0, true) }
+		c.trail[i].OnRepaired = func(data []byte) { c.frame(data, trailDelay, true) }
+		c.centre[i].OnRepaired = func(data []byte) { c.frame(data, midWindow/2, true) }
 	}
+	c.SetRepair(true)
 	return c
+}
+
+// SetRepair turns error correction on or off. It is on by default.
+//
+// When a frame fails its CRC by what looks like a single wrong decision,
+// the decoder can put it right, which recovers roughly a third more of the
+// weakest messages. The price is a small rise in the chance of passing a
+// wrong message as genuine; see hdlc.Deframer.
+func (c *Channel) SetRepair(on bool) {
+	var test func([]byte) bool
+	if on {
+		test = plausible
+	}
+	for i := range c.zero {
+		c.zero[i].Repair, c.trail[i].Repair, c.centre[i].Repair = test, test, test
+	}
 }
 
 // Process consumes discriminator samples.
@@ -113,7 +141,7 @@ func (c *Channel) Process(samples []float32) {
 
 		// Slicer 1: threshold at zero. Right when the tuner is on
 		// frequency, and unaffected by noise around the burst.
-		c.zero[p].push(v > 0)
+		c.zero[p].push(v)
 
 		// Slicers 2 and 3: threshold halfway between the extremes seen in
 		// a window of recent samples. This follows the shift in level
@@ -136,31 +164,54 @@ func (c *Channel) Process(samples []float32) {
 		// matters at the end of a burst: the transmitter switches off
 		// right after the end flag, and a window reaching past it would
 		// be measuring noise.
-		c.trail[(c.n-trailDelay+midWindow)%samplesPerSymbol].push(c.ring[(c.n-trailDelay+midWindow)%midWindow] > mid)
+		c.trail[(c.n-trailDelay+midWindow)%samplesPerSymbol].push(c.ring[(c.n-trailDelay+midWindow)%midWindow] - mid)
 
 		// Slicer 3 decides the sample in the middle of the window. Seeing
 		// both sides gives a steadier threshold for bursts that are
 		// followed by more signal, and it decodes some that slicer 2
 		// does not.
-		c.centre[p].push(c.ring[(c.n+midWindow/2)%midWindow] > mid)
+		c.centre[p].push(c.ring[(c.n+midWindow/2)%midWindow] - mid)
 
 		c.n++
+		if c.heldDue != 0 && c.n >= c.heldDue {
+			c.release()
+		}
 	}
 }
 
-func (p *phase) push(level bool) {
+// Flush reports anything still being held back. Call it when the input
+// ends.
+func (c *Channel) Flush() {
+	if c.heldDue != 0 {
+		c.release()
+	}
+}
+
+// release reports the held repaired frame.
+func (c *Channel) release() {
+	c.heldDue = 0
+	c.report(c.held, c.heldAt)
+}
+
+// push takes one sample, as its distance above the slicing threshold.
+func (p *phase) push(soft float32) {
+	level, confidence := soft > 0, soft
+	if !level {
+		confidence = -soft
+	}
 	// NRZI: a change of tone is a 0, no change is a 1.
 	if level == p.level {
-		p.Push(1)
+		p.PushSoft(1, confidence)
 	} else {
-		p.Push(0)
+		p.PushSoft(0, confidence)
 	}
 	p.level = level
 }
 
-// frame handles a frame that passed its CRC. delay is how many samples
-// behind the newest one its final bit was decided.
-func (c *Channel) frame(data []byte, delay int) {
+// frame handles a frame that passed its CRC, as received or after repair.
+// delay is how many samples behind the newest one its final bit was
+// decided.
+func (c *Channel) frame(data []byte, delay int, repaired bool) {
 	if !plausible(data) {
 		return
 	}
@@ -170,12 +221,39 @@ func (c *Channel) frame(data []byte, delay int) {
 			return
 		}
 	}
+	at := c.span(len(data), delay)
+	at.Repaired = repaired
+
+	// The decoders see the end of a frame at slightly different moments.
+	// If the first to deliver it needed repair, wait for the slowest of
+	// the others before saying so: one of them may have it clean.
+	if c.heldDue != 0 {
+		if bytes.Equal(c.held, data) {
+			if repaired {
+				return
+			}
+			c.heldDue = 0 // the clean copy replaces the repaired one
+		} else {
+			c.release()
+		}
+	}
+	if repaired {
+		c.held = append(c.held[:0], data...)
+		c.heldAt, c.heldDue = at, c.n+midWindow
+		return
+	}
+	c.report(data, at)
+}
+
+// report passes a frame on and remembers it, so that copies from other
+// decoders are dropped.
+func (c *Channel) report(data []byte, at Span) {
 	r := &c.recent[c.next]
 	c.next = (c.next + 1) % len(c.recent)
 	r.data = append(r.data[:0], data...)
 	r.at = c.n
 	if c.OnFrame != nil {
-		c.OnFrame(data, c.span(len(data), delay))
+		c.OnFrame(data, at)
 	}
 }
 

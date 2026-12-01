@@ -277,7 +277,7 @@ func (s *sink) frame(f demod.Frame) {
 
 	wantJSON := s.stdout != nil && s.stdoutJSON
 	if wantJSON || s.table != nil || s.jsonHub.Clients() > 0 {
-		rec := decode.Record{Channel: string(channel), NMEA: sentences, Message: s.decoder.Decode(data)}
+		rec := decode.Record{Channel: string(channel), NMEA: sentences, Repaired: f.Repaired, Message: s.decoder.Decode(data)}
 		rec.Type, rec.MMSI = decode.Header(data)
 		if s.now != nil {
 			rec.Time = s.now().UTC()
@@ -363,6 +363,7 @@ func openInput(cfg *config, stdin io.Reader) (*input, error) {
 	}
 	in.closer = r
 	rx.AFC = !cfg.noAFC
+	rx.SetRepair(!cfg.noRepair)
 	in.flush = rx.Flush
 	in.radio = func() tui.Radio {
 		var state tui.Radio
@@ -431,7 +432,15 @@ func openAudio(cfg *config, stdin io.Reader) (*input, error) {
 	for i := range decoders {
 		name := names[i]
 		decoders[i] = demod.NewChannel()
-		decoders[i].OnFrame = func(data []byte, _ demod.Span) { onFrame(demod.Frame{Channel: name, Data: data}) }
+		decoders[i].SetRepair(!cfg.noRepair)
+		decoders[i].OnFrame = func(data []byte, at demod.Span) {
+			onFrame(demod.Frame{Channel: name, Data: data, Repaired: at.Repaired})
+		}
+	}
+	in.flush = func() {
+		for _, d := range decoders {
+			d.Flush()
+		}
 	}
 	var block [][]float32
 	in.step = func(f func(demod.Frame)) error {
