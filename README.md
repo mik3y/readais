@@ -53,20 +53,32 @@ The tuner is set midway between the two AIS channels (161.975 and 162.025 MHz) a
 In a terminal, `readais` shows a live table of the vessels it can hear:
 
 ```
-readais 0.1 │ RTL-SDR device 0 │ 3 vessels │ 1,204 msgs · 38/min │ A 611 · B 593
-MMSI      Name          Type    Status    Position                  Range   Speed Course Destination Msgs  Seen
-366000001 EVER FORWARD  Cargo   Under way 37.9000°N 122.5000°W  7.7 nm NW 12.3 kn 204° ↙ OAKLAND      212    0s
-993692001 SF BUOY       Nav aid           37.7500°N 122.6900°W 14.1 nm W                               31 1m30s
-367000002 ALASKAN       Tanker  Moored                                                                  4 8m00s
-↑↓ select · ⏎ details · s sort (range) · q quit
+ readais 0.1 │ RTL-SDR device 0 │ 3 vessels │ 1,204 msgs · 38/min │ A 611 · B 593 │ noise -46/-47 dBFS │ tuner +1.0 ppm
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━┳━━━━━━━━┳━━━━━━━┓
+┃ MMSI      ┃ Name         ┃ Type    ┃ Status    ┃ Position             ┃      Range ┃   Speed ┃ Course ┃ Signal ┃  Seen ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━╇━━━━━━━━╇━━━━━━━┩
+│ 366000001 │ EVER FORWARD │ Cargo   │ Under way │ 37.9000°N 122.5000°W │  7.7 nm NW │ 12.3 kn │ 204° ↙ │  18 dB │    0s │
+├───────────┼──────────────┼─────────┼───────────┼──────────────────────┼────────────┼─────────┼────────┼────────┼───────┤
+│ 993692001 │ SF BUOY      │ Nav aid │           │ 37.7500°N 122.6900°W │ 14.1 nm W  │         │        │  13 dB │ 1m30s │
+└───────────┴──────────────┴─────────┴───────────┴──────────────────────┴────────────┴─────────┴────────┴────────┴───────┘
+┌──────────────────────────────────────────────────── Log ────────────────────────────────────────────────────┐
+│ 12:00:07 !AIVDM,1,1,,A,15MwlV0P00GRUEdCD@0p4OvT0<11,0*71                                                    │
+└─────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ select · ⏎ details · l log · b borders · s sort: range · q quit
 ```
 
 A vessel's row builds up over time, because AIS spreads what it knows over several messages: position and speed arrive every few seconds, the name, type and destination only every six minutes. A row is bold for a moment each time its vessel is heard, and grey once it has been silent for seven minutes.
 
+The header shows totals for the session and the state of the radio: the noise level on each channel, and the tuner's frequency error, which is measured from the signals and corrected automatically. The Signal column is how far each vessel's last message stood above the noise; around 10 dB is the least that decodes reliably. Watching these while adjusting `-gain` or moving the antenna shows what helps.
+
+The log pane shows what `-format nmea` would have printed: each message's sentences, and status messages.
+
 | Key | Action |
 |---|---|
 | `↑` `↓` `PgUp` `PgDn` | Move the selection. It stays on the same vessel as rows reorder. |
-| `Enter` or `d` | Show or hide everything known about the selected vessel. |
+| `Enter` or `d` | Show or hide everything known about the selected vessel. On a wide terminal it sits beside the log; on a narrow one it takes the log's place. |
+| `l` | Show or hide the log. |
+| `b` | Turn the table's lines off, which fits twice as many vessels on screen, or back on. |
 | `s` | Change the sort order: name, last heard, messages, range. |
 | `Ctrl-L` | Redraw the screen. |
 | `q` or `Ctrl-C` | Quit. |
@@ -91,7 +103,7 @@ Common options:
 | Option | Meaning |
 |---|---|
 | `-gain 40.2` | Tuner gain in dB. The default is `auto`. |
-| `-ppm 3` | Correct for the tuner's crystal error, in parts per million. |
+| `-ppm 3` | Correct for the tuner's crystal error, in parts per million. Rarely needed: up to about 50 ppm is measured and corrected automatically (`-no-afc` turns that off). |
 | `-device 1` | Use the second RTL-SDR. |
 | `-format nmea` | Print AIVDM sentences instead of showing the table. |
 | `-format json` | Print decoded messages, one JSON object per line. |
@@ -116,10 +128,24 @@ nc localhost 10110
 Each line is one message:
 
 ```json
-{"time":"2026-12-01T21:15:58.397149763Z","channel":"A","type":1,"mmsi":366998680,"nmea":["!AIVDM,1,1,,A,15MwlV0P00GRUEdCD@0p4OvT0<11,0*71"],"message":{"MessageID":1,"UserID":366998680,"NavigationalStatus":0,"Sog":0,"Longitude":-118.27425666666666,"Latitude":33.75787166666667,"Cog":206.5,"TrueHeading":511,"Timestamp":18}}
+{"time":"2026-12-01T21:15:58.397149763Z","channel":"A","type":1,"mmsi":366998680,"nmea":["!AIVDM,1,1,,A,15MwlV0P00GRUEdCD@0p4OvT0<11,0*71"],"signal":{"level":-32.4,"noise":-46.1,"snr":13.7,"freq_error":212},"message":{"MessageID":1,"UserID":366998680,"NavigationalStatus":0,"Sog":0,"Longitude":-118.27425666666666,"Latitude":33.75787166666667,"Cog":206.5,"TrueHeading":511,"Timestamp":18}}
 ```
 
-(Some fields of `message` are left out above.) The fields inside `message` depend on the message type and are named as in [go-ais](https://github.com/BertoldVdb/go-ais), which does the decoding. `message` is absent when a message passed its checksum but is malformed. `time` is when the message was received; for a recording it is when decoding started.
+(Some fields of `message` are left out above.)
+
+| Field | Meaning |
+|---|---|
+| `time` | When the message was received. For a recording, when decoding started. |
+| `channel` | `A` (161.975 MHz) or `B` (162.025 MHz). |
+| `type`, `mmsi` | The AIS message type and the sender. |
+| `nmea` | The same message as AIVDM sentences. |
+| `signal.level` | Power of the transmission in dBFS: decibels below the strongest signal the tuner can represent. |
+| `signal.noise` | Power in the channel between transmissions, in dBFS. |
+| `signal.snr` | `level` minus `noise`, in dB. |
+| `signal.freq_error` | How far off the channel frequency the transmission appeared, in Hz. Mostly the tuner's own error. |
+| `message` | The decoded fields, which depend on the type. They are named as in [go-ais](https://github.com/BertoldVdb/go-ais), which does the decoding. |
+
+`signal` is absent for audio inputs and for the first tenth of a second of a stream. `message` is absent when a message passed its checksum but could not be decoded.
 
 ### Other inputs
 
@@ -175,14 +201,15 @@ Each stage is a small package under `internal/`, with tests that are meant to be
 | `track` | Merges messages into a picture of each vessel. |
 | `tui` | Draws the vessel table. |
 
-The demodulator follows the simple approach of `rtl_ais`: an FM discriminator followed by a bit slicer. Instead of recovering the transmitter's clock, it decodes all five possible sampling phases at once and lets the CRC pick the winner.
+The demodulator follows the simple approach of `rtl_ais`: an FM discriminator followed by a bit slicer. Instead of recovering the transmitter's clock, it decodes all five possible sampling phases at once, with three ways of setting the slicing threshold, and lets the CRC pick the winner. Frames that pass the CRC must also be the right length for their message type.
+
+A cheap tuner can be tens of parts per million off frequency, which would put signals partly outside the channel filter. The receiver measures that error from the signals themselves, before decoding them: squaring a GMSK signal turns it into two spectral lines 9600 Hz apart, centred on twice the carrier frequency. The error is then removed ahead of the channel filter.
 
 ## Decisions and future work
 
 * **Output formats.** AIVDM sentences are the baseline because every downstream consumer understands them. JSON gives decoded messages. A protobuf output, as found in the ADS-B world, would add a typed schema and compact encoding, and is deferred until there is a consumer that wants it.
 * **RTL-SDR access.** `readais` links `librtlsdr` directly with cgo, so that a single program does everything. Other SDRs could be added behind the same interface.
 * **Reception quality.** More sophisticated demodulators, as in AIS-catcher, decode noticeably more messages than the discriminator approach used here. The sample recordings give a benchmark to improve against.
-* **Signal metadata.** Signal level and frequency error per message are not reported yet.
 * **Packaging.** There are no release builds, CI or systemd unit yet.
 
 ## License
