@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Go ${{ matrix.go }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        # The oldest Go the module supports, and the newest.
+        go: ["1.22", "stable"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+
+      - name: Install librtlsdr (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y librtlsdr-dev pkg-config
+      - name: Install librtlsdr (macOS)
+        if: runner.os == 'macOS'
+        run: brew install librtlsdr pkg-config
+
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: Vet
+        run: go vet ./...
+      - name: Build with RTL-SDR support
+        run: make build
+      - name: Build without it
+        run: make build-pure
+      - name: Test
+        run: make test
+
+  recordings:
+    name: Decode sample recordings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      # The recordings are fetched from a pinned commit of another
+      # project, so the Makefile is the whole cache key.
+      - uses: actions/cache@v4
+        with:
+          path: testdata/recordings
+          key: recordings-${{ hashFiles('Makefile') }}
+      - name: Test against recordings
+        run: make test-recordings
