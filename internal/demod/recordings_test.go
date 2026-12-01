@@ -21,11 +21,11 @@ const recordingsDir = "../../testdata/recordings"
 var wantFrames = map[string]int{
 	// Two receivers that mostly hear the same transmissions, so many of
 	// these are one message counted on each side.
-	"helsinki.xx.s16le-48k.raw":              431,
-	"la-lb.x.wav":                            115,
-	"long-beach.x.wav":                       116,
-	"rtlfm-2015-04-19-p45.a.s16le-48k.raw":   22,
-	"rtlfm-2015-04-19-p45.b.s16le-48k.raw":   31,
+	"helsinki.xx.s16le-48k.raw":              444,
+	"la-lb.x.wav":                            116,
+	"long-beach.x.wav":                       117,
+	"rtlfm-2015-04-19-p45.a.s16le-48k.raw":   23,
+	"rtlfm-2015-04-19-p45.b.s16le-48k.raw":   35,
 	"rtlfm-2015-04-19-p50.a.s16le-48k.raw":   22,
 	"rtlfm-2015-04-19-p50.b.s16le-48k.raw":   46,
 	"rtlfm-2018-07-15-take1.a.s16le-48k.raw": 5,

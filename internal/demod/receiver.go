@@ -110,10 +110,14 @@ func NewReceiver(sampleRate int) (*Receiver, error) {
 	// 50 kHz away.
 	n1 := int(3.3*fs/32000) | 1
 	stage1 := dsp.LowPass(n1, 24000/fs)
-	// Stage 2 sets the bandwidth seen by the discriminator. The signal is
-	// about +-7 kHz wide; a little extra leaves room for the transmitter
-	// being slightly off frequency.
-	stage2 := dsp.LowPass(31, 8500.0/AudioRate)
+	// Stage 2 sets the bandwidth seen by the discriminator, and is a
+	// compromise. A discriminator falls apart once noise rivals the
+	// signal, so the less noise let in the better: narrowing this from
+	// 8.5 to 7 kHz gained about 15% more of the weakest messages. But it
+	// must still pass a signal that is off frequency, by the transmitter's
+	// error and by whatever tuner error has not been corrected; narrower
+	// than this, strong signals a few kHz off start to be lost.
+	stage2 := dsp.LowPass(31, 7000.0/AudioRate)
 
 	r := &Receiver{AFC: true, rate: sampleRate}
 	for i, name := range []byte{'A', 'B'} {

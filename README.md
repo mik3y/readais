@@ -202,7 +202,7 @@ Each stage is a small package under `internal/`, with tests that are meant to be
 | `track` | Merges messages into a picture of each vessel. |
 | `tui` | Draws the vessel table. |
 
-The demodulator follows the simple approach of `rtl_ais`: an FM discriminator followed by a bit slicer. Instead of recovering the transmitter's clock, it decodes all five possible sampling phases at once, with three ways of setting the slicing threshold, and lets the CRC pick the winner. Frames that pass the CRC must also be the right length for their message type.
+The demodulator follows the simple approach of `rtl_ais`: an FM discriminator followed by a bit slicer. Instead of recovering the transmitter's clock, it decodes all five possible sampling phases at once, with four ways of setting the slicing threshold, and lets the CRC pick the winner. The most effective of the four measures the threshold from the preamble that opens every burst and holds it for the rest of the frame. Frames that pass the CRC must also be the right length for their message type.
 
 When a frame fails its CRC, the decoder looks at the few bit decisions it was least sure of and tries reversing each. If exactly one of those makes the frame valid, it is accepted. On signals at the edge of reception this recovers roughly a third more messages. The cost is a slightly higher chance of a wrong message getting through, since a 16-bit CRC passes one random pattern in 65,536 and repair makes a few tries per failed frame where there was one. JSON output marks such messages `"repaired": true`, and `-no-repair` turns the feature off.
 

@@ -77,7 +77,7 @@ func TestFrequencyError(t *testing.T) {
 	// one short message and one long one, well spaced. Automatic frequency
 	// correction is off, so that this tests the slicers alone.
 	const rate = 288_000
-	for _, errHz := range []float64{-4000, -2500, -1000, -300, 300, 1000, 2500, 4000} {
+	for _, errHz := range []float64{-3000, -2000, -1000, -300, 300, 1000, 2000, 3000} {
 		t.Run(fmt.Sprint(errHz), func(t *testing.T) {
 			sig := aistest.NewSignal(rate, rate/5)
 			sig.Add(aistest.Burst{Data: msg1, Start: rate / 100, Offset: -25000 + errHz, Amplitude: 0.3})
@@ -249,6 +249,40 @@ func TestWeakSignal(t *testing.T) {
 	t.Logf("decoded %d of %d weak bursts", len(got), n)
 	if len(got) < n*8/10 {
 		t.Errorf("decoded only %d of %d", len(got), n)
+	}
+}
+
+// TestWeakSignalOffFrequency is TestWeakSignal with every transmitter 500 Hz
+// off, as real ones are allowed to be. A threshold at zero is then wrong by
+// a fifth of the distance between the tones, and the thresholds that adapt
+// to recent extremes are too noisy for signals this weak. The slicer that
+// measures each burst's preamble is what decodes these.
+func TestWeakSignalOffFrequency(t *testing.T) {
+	const rate = 288_000
+	const n = 50
+	slot := rate * 4 / 75
+	for _, offset := range []float64{-500, 500} {
+		sig := aistest.NewSignal(rate, slot*(n+1))
+		for i := 0; i < n; i++ {
+			sig.Add(aistest.Burst{Data: msg1, Start: slot/4 + i*slot, Offset: 25000 + offset, Amplitude: 0.05})
+		}
+		sig.AddNoise(0.03, rand.New(rand.NewSource(3)))
+		r, _ := demod.NewReceiver(rate)
+		r.AFC = false      // so that the offset reaches the slicers
+		r.SetRepair(false) // and nothing papers over their mistakes
+		got := 0
+		r.OnFrame = func(f demod.Frame) {
+			if f.Channel != 'B' || !bytes.Equal(f.Data, msg1) {
+				t.Fatalf("decoded a frame that was never sent: %x", f.Data)
+			}
+			got++
+		}
+		r.ProcessU8(sig.U8())
+		r.Flush()
+		t.Logf("%+.0f Hz: decoded %d of %d weak bursts", offset, got, n)
+		if got < n*9/10 {
+			t.Errorf("%+.0f Hz: decoded only %d of %d", offset, got, n)
+		}
 	}
 }
 

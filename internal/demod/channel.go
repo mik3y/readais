@@ -26,6 +26,9 @@ const (
 	midWindow = 12 * samplesPerSymbol
 	// trailDelay is how far behind the newest sample slicer 2 decides.
 	trailDelay = 2 * samplesPerSymbol
+	// heldDelay is how far behind slicer 4 decides: further than any of
+	// the others, which have to find a flag before it gets there.
+	heldDelay = midWindow/2 + 2*samplesPerSymbol
 	// postFilterTaps is the length of the post-detection filter.
 	postFilterTaps = 41
 	// historySize is how many samples are kept for looking back at a
@@ -40,7 +43,7 @@ const (
 // The scale of the samples does not matter.
 //
 // There is no clock recovery loop. Instead every one of the five possible
-// sampling phases is decoded in parallel, with three different slicing
+// sampling phases is decoded in parallel, with four different slicing
 // thresholds, and the CRC picks the winners. Identical frames found by more
 // than one decoder are reported once.
 type Channel struct {
@@ -58,14 +61,37 @@ type Channel struct {
 	history [historySize]float32
 
 	zero, trail, centre [samplesPerSymbol]phase
+	// held is the fourth set of decoders; see trained.
+	held [samplesPerSymbol]trained
 
 	recent [4]recentFrame
 	next   int
-	// held is a repaired frame waiting to see whether another decoder
+	// pending is a repaired frame waiting to see whether another decoder
 	// produces the same frame without needing repair.
-	held    []byte
-	heldAt  Span
-	heldDue int // sample number at which to stop waiting; 0 if none held
+	pending    []byte
+	pendingAt  Span
+	pendingDue int // sample number at which to stop waiting; 0 if none
+}
+
+// trained is a decoder whose threshold is measured once per burst and then
+// held.
+//
+// Every burst opens with a preamble of 24 alternating bits, there for just
+// this purpose: its two tones are present in equal measure, so its average
+// level is exactly the midpoint between them, whatever the data that
+// follows. Averaging over 100 samples also makes it far less noisy than
+// the extremes the adaptive slicers go by, which matters most for weak
+// signals.
+//
+// The preamble can only be recognised in hindsight, when the start flag
+// after it has been seen. So this decoder runs heldDelay samples behind the
+// others, and lets them find the flags: when any of them reports one, the
+// threshold is measured from the samples before it, and this decoder
+// starts a frame at the sample after it.
+type trained struct {
+	phase
+	threshold float32
+	startAt   int // sample number of the first bit after the flag; 0 if none
 }
 
 // Span says which samples a frame occupied.
@@ -111,6 +137,11 @@ func NewChannel() *Channel {
 		c.zero[i].OnRepaired = func(data []byte) { c.frame(data, 0, true) }
 		c.trail[i].OnRepaired = func(data []byte) { c.frame(data, trailDelay, true) }
 		c.centre[i].OnRepaired = func(data []byte) { c.frame(data, midWindow/2, true) }
+		c.held[i].OnFrame = func(data []byte) { c.frame(data, heldDelay, false) }
+		c.held[i].OnRepaired = func(data []byte) { c.frame(data, heldDelay, true) }
+		c.zero[i].OnFlag = func() { c.flag(i, 0) }
+		c.trail[i].OnFlag = func() { c.flag(i, trailDelay) }
+		c.centre[i].OnFlag = func() { c.flag(i, midWindow/2) }
 	}
 	c.SetRepair(true)
 	return c
@@ -128,7 +159,7 @@ func (c *Channel) SetRepair(on bool) {
 		test = plausible
 	}
 	for i := range c.zero {
-		c.zero[i].Repair, c.trail[i].Repair, c.centre[i].Repair = test, test, test
+		c.zero[i].Repair, c.trail[i].Repair, c.centre[i].Repair, c.held[i].Repair = test, test, test, test
 	}
 }
 
@@ -172,25 +203,59 @@ func (c *Channel) Process(samples []float32) {
 		// does not.
 		c.centre[p].push(c.ring[(c.n+midWindow/2)%midWindow] - mid)
 
+		// Slicer 4: the threshold measured from the burst's preamble.
+		if at := c.n - heldDelay; at >= 0 {
+			h := &c.held[at%samplesPerSymbol]
+			soft := c.history[at%historySize] - h.threshold
+			if at == h.startAt {
+				// The flag has just ended. Its last sample sets the
+				// tone that the first bit is compared with.
+				h.Start()
+				h.level = c.history[(at-samplesPerSymbol+historySize)%historySize] > h.threshold
+			}
+			h.push(soft)
+		}
+
 		c.n++
-		if c.heldDue != 0 && c.n >= c.heldDue {
+		if c.pendingDue != 0 && c.n >= c.pendingDue {
 			c.release()
 		}
 	}
 }
 
+// flag is called when one of the first three slicers recognises a flag on
+// sampling phase p. delay is how far behind the newest sample that slicer
+// decides.
+func (c *Channel) flag(p, delay int) {
+	end := c.n - delay // the sample that completed the flag
+	const (
+		flagSamples     = 8 * samplesPerSymbol
+		preambleSamples = 20 * samplesPerSymbol // a whole number of its 4-bit cycles
+	)
+	if end < flagSamples+preambleSamples {
+		return
+	}
+	var sum float32
+	for i := end - flagSamples - preambleSamples; i < end-flagSamples; i++ {
+		sum += c.history[i%historySize]
+	}
+	h := &c.held[p]
+	h.threshold = sum / preambleSamples
+	h.startAt = end + samplesPerSymbol
+}
+
 // Flush reports anything still being held back. Call it when the input
 // ends.
 func (c *Channel) Flush() {
-	if c.heldDue != 0 {
+	if c.pendingDue != 0 {
 		c.release()
 	}
 }
 
-// release reports the held repaired frame.
+// release reports the pending repaired frame.
 func (c *Channel) release() {
-	c.heldDue = 0
-	c.report(c.held, c.heldAt)
+	c.pendingDue = 0
+	c.report(c.pending, c.pendingAt)
 }
 
 // push takes one sample, as its distance above the slicing threshold.
@@ -227,19 +292,19 @@ func (c *Channel) frame(data []byte, delay int, repaired bool) {
 	// The decoders see the end of a frame at slightly different moments.
 	// If the first to deliver it needed repair, wait for the slowest of
 	// the others before saying so: one of them may have it clean.
-	if c.heldDue != 0 {
-		if bytes.Equal(c.held, data) {
+	if c.pendingDue != 0 {
+		if bytes.Equal(c.pending, data) {
 			if repaired {
 				return
 			}
-			c.heldDue = 0 // the clean copy replaces the repaired one
+			c.pendingDue = 0 // the clean copy replaces the repaired one
 		} else {
 			c.release()
 		}
 	}
 	if repaired {
-		c.held = append(c.held[:0], data...)
-		c.heldAt, c.heldDue = at, c.n+midWindow
+		c.pending = append(c.pending[:0], data...)
+		c.pendingAt, c.pendingDue = at, c.n+heldDelay+samplesPerSymbol
 		return
 	}
 	c.report(data, at)
