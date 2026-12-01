@@ -324,7 +324,13 @@ func TestRTLTCP(t *testing.T) {
 		}
 		defer conn.Close()
 		conn.Write([]byte("RTL0\x00\x00\x00\x05\x00\x00\x00\x1d"))
-		go io.Copy(io.Discard, conn) // tuner commands
+		// Take in the tuner commands before sending anything: six of
+		// them for a manual gain, five bytes each. Closing a connection
+		// with unread data in it makes the other end see a reset, not a
+		// clean end of stream.
+		if _, err := io.ReadFull(conn, make([]byte, 6*5)); err != nil {
+			return
+		}
 		conn.Write(testIQ())
 	}()
 	stdout, _, err := readais(t, nil, "-rtl-tcp", ln.Addr().String(), "-sample-rate", "288000", "-gain", "40.2")
