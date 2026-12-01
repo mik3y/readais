@@ -4,8 +4,18 @@ package source
 
 /*
 #cgo pkg-config: librtlsdr
+#include <stdint.h>
 #include <stdlib.h>
 #include <rtl-sdr.h>
+
+// Defined in rtlsdr_callback.go.
+extern void readaisSamples(unsigned char *buf, uint32_t len, void *ctx);
+
+// cgo cannot pass a Go function as a C callback directly, nor an integer
+// as a void pointer, so both are done here.
+static int readais_read_async(rtlsdr_dev_t *dev, uintptr_t handle, uint32_t buf_num, uint32_t buf_len) {
+	return rtlsdr_read_async(dev, readaisSamples, (void *)handle, buf_num, buf_len);
+}
 */
 import "C"
 
@@ -14,15 +24,43 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"unsafe"
+	"runtime/cgo"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // RTLSDRSupported reports whether this build can talk to RTL-SDR devices
 // directly.
 const RTLSDRSupported = true
 
+const (
+	// usbBlock is the size of each transfer from the device, in bytes:
+	// about 20 ms of samples at the default rate. It must be a multiple
+	// of 512.
+	usbBlock = 1 << 16
+	// usbTransfers is how many transfers librtlsdr keeps queued with the
+	// operating system.
+	usbTransfers = 15
+	// queueBlocks is how many blocks may wait to be read: over a second's
+	// worth at the default rate.
+	queueBlocks = 64
+)
+
+// rtlsdr reads from a device on a thread of its own.
+//
+// The device holds very few samples itself. So librtlsdr keeps several
+// transfers queued with the operating system and hands each block to a
+// callback as it arrives; the callback only copies the block into a queue,
+// from which Read takes it.
 type rtlsdr struct {
-	dev *C.rtlsdr_dev_t
+	*blockQueue
+	dev    *C.rtlsdr_dev_t
+	handle cgo.Handle
+
+	stopped chan struct{} // closed when the reading thread has finished
+	closing atomic.Bool
+	once    sync.Once
 }
 
 // OpenRTLSDR opens the RTL-SDR device with the given index (0 is the first
@@ -39,11 +77,17 @@ func OpenRTLSDR(index int, cfg TunerConfig) (io.ReadCloser, error) {
 	if rc := C.rtlsdr_open(&dev, C.uint32_t(index)); rc != 0 {
 		return nil, fmt.Errorf("opening RTL-SDR device %d failed (code %d); is another program using it?", index, int(rc))
 	}
-	r := &rtlsdr{dev: dev}
+	r := &rtlsdr{
+		blockQueue: newBlockQueue(queueBlocks),
+		dev:        dev,
+		stopped:    make(chan struct{}),
+	}
 	if err := r.configure(cfg); err != nil {
-		r.Close()
+		C.rtlsdr_close(dev)
 		return nil, err
 	}
+	r.handle = cgo.NewHandle(r)
+	go r.run()
 	return r, nil
 }
 
@@ -96,33 +140,41 @@ func (r *rtlsdr) nearestGain(want int) int {
 	return best
 }
 
-func (r *rtlsdr) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
+// run is the reading thread. rtlsdr_read_async does not return until the
+// device fails or Close cancels it.
+func (r *rtlsdr) run() {
+	rc := C.readais_read_async(r.dev, C.uintptr_t(r.handle), usbTransfers, usbBlock)
+	var err error
+	switch {
+	case r.closing.Load():
+		// Stopped on request: the stream simply ends.
+	case rc != 0:
+		err = fmt.Errorf("reading from RTL-SDR failed (code %d)", int(rc))
+	default:
+		err = errors.New("RTL-SDR stopped sending samples; was it unplugged?")
 	}
-	if r.dev == nil {
-		return 0, errors.New("RTL-SDR device is closed")
-	}
-	// The USB layer wants requests in multiples of 512 bytes.
-	want := len(p)
-	if want >= 512 {
-		want -= want % 512
-	}
-	var n C.int
-	if rc := C.rtlsdr_read_sync(r.dev, unsafe.Pointer(&p[0]), C.int(want), &n); rc != 0 {
-		return 0, fmt.Errorf("reading from RTL-SDR failed (code %d)", int(rc))
-	}
-	if n == 0 {
-		return 0, io.ErrUnexpectedEOF
-	}
-	return int(n), nil
+	r.finish(err)
+	close(r.stopped)
 }
 
+// Close stops the device. It is safe to call while a Read is waiting,
+// which then returns io.EOF.
 func (r *rtlsdr) Close() error {
-	if r.dev != nil {
+	r.once.Do(func() {
+		r.closing.Store(true)
+		// Cancelling has no effect until the reading thread has got as
+		// far as starting its transfers, so keep asking until it stops.
+		for stopped := false; !stopped; {
+			C.rtlsdr_cancel_async(r.dev)
+			select {
+			case <-r.stopped:
+				stopped = true
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
 		C.rtlsdr_close(r.dev)
-		r.dev = nil
-	}
+		r.handle.Delete()
+	})
 	return nil
 }
 
