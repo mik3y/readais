@@ -12,11 +12,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gdamore/tcell/v2"
+	"golang.org/x/term"
+
 	"github.com/mik3y/readais/internal/decode"
 	"github.com/mik3y/readais/internal/demod"
 	"github.com/mik3y/readais/internal/nmea"
 	"github.com/mik3y/readais/internal/output"
 	"github.com/mik3y/readais/internal/source"
+	"github.com/mik3y/readais/internal/track"
+	"github.com/mik3y/readais/internal/tui"
 )
 
 // statusInterval is how often a line of statistics is logged.
@@ -36,8 +41,19 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		}
 		return flag.ErrHelp
 	}
+	if cfg.format == "" {
+		cfg.format = "nmea"
+		if !cfg.daemon && isTerminal(stdout) {
+			cfg.format = "tui"
+		}
+	}
+	// Status goes to standard error, until the full-screen display takes
+	// the terminal over and shows it instead.
+	var display *tui.UI
 	logf := func(format string, a ...any) {
-		if !cfg.quiet {
+		if display != nil {
+			display.SetStatus(fmt.Sprintf(format, a...))
+		} else if !cfg.quiet {
 			fmt.Fprintf(stderr, "readais: "+format+"\n", a...)
 		}
 	}
@@ -45,7 +61,10 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	// Open the outputs before the input, so that a bad address is reported
 	// without first claiming the radio.
 	sink := &sink{nmeaHub: output.NewHub(), jsonHub: output.NewHub(), decoder: decode.NewDecoder()}
-	if !cfg.daemon {
+	switch {
+	case cfg.format == "tui":
+		sink.table = track.NewTable()
+	case !cfg.daemon:
 		sink.stdout = bufio.NewWriter(stdout)
 		sink.stdoutJSON = cfg.format == "json"
 	}
@@ -102,39 +121,102 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		sink.now = func() time.Time { return start }
 	}
 
-	status := time.NewTicker(statusInterval)
-	defer status.Stop()
-	for {
-		err := in.step(sink.frame)
-		sink.flush()
-		if ctx.Err() != nil {
-			err = nil
-			break
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("reading from %s: %w", in.name, err)
-		}
-		select {
-		case <-status.C:
-			logf("%d messages so far, %d clients connected",
-				sink.count, sink.nmeaHub.Clients()+sink.jsonHub.Clients())
-		default:
+	// receive decodes input until it ends or ctx is cancelled.
+	receive := func(ctx context.Context) error {
+		status := time.NewTicker(statusInterval)
+		defer status.Stop()
+		for {
+			err := in.step(sink.frame)
+			sink.flush()
+			if ctx.Err() != nil || err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("reading from %s: %w", in.name, err)
+			}
+			select {
+			case <-status.C:
+				if display == nil {
+					logf("%d messages so far, %d clients connected",
+						sink.count, sink.nmeaHub.Clients()+sink.jsonHub.Clients())
+				}
+			default:
+			}
 		}
 	}
+
+	if cfg.format != "tui" {
+		if err := receive(ctx); err != nil {
+			return err
+		}
+		logf("%d messages received", sink.count)
+		return sink.err
+	}
+
+	// The display owns this goroutine and the receiver gets its own. Either
+	// one finishing ends the other, except that a recording running out
+	// leaves the display up for the results to be read.
+	maxAge := cfg.maxAge
+	if !in.live {
+		// A recording is over in moments. Keep what it held on screen.
+		maxAge = 100 * 365 * 24 * time.Hour
+	}
+	display = tui.New(sink.table, tui.Options{
+		Version: version,
+		Source:  in.name,
+		MaxAge:  maxAge,
+		Home:    cfg.location,
+		Screen:  testScreen,
+		Clients: func() int { return sink.nmeaHub.Clients() + sink.jsonHub.Clients() },
+	})
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	received := make(chan error, 1)
+	go func() {
+		err := receive(ctx)
+		if err != nil {
+			display.Stop()
+		} else if ctx.Err() == nil {
+			display.SetStatus("End of input. Press q to quit.")
+		}
+		received <- err
+	}()
+	uiErr := display.Run(ctx)
+	cancel()
+	if !in.device {
+		// Interrupt a read that may never return by itself. A radio's
+		// reads are short, and the receiver sees the cancellation next.
+		closeInput()
+	}
+	err = <-received
+	display = nil // the terminal is back; report on standard error again
+	if err != nil {
+		return err
+	}
+	if uiErr != nil {
+		return fmt.Errorf("cannot use the terminal: %w (try -format nmea)", uiErr)
+	}
 	logf("%d messages received", sink.count)
-	return sink.err
+	return nil
+}
+
+// testScreen stands in for the terminal in tests.
+var testScreen tcell.Screen
+
+// isTerminal reports whether w is an interactive terminal.
+func isTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	return ok && term.IsTerminal(int(f.Fd()))
 }
 
 // sink turns frames into output lines and hands them to stdout and the
 // socket clients.
 type sink struct {
-	stdout     *bufio.Writer // nil in daemon mode
+	stdout     *bufio.Writer // nil when nothing is printed
 	stdoutJSON bool
 	nmeaHub    *output.Hub
 	jsonHub    *output.Hub
+	table      *track.Table // nil unless the vessel table is shown
 
 	encoder nmea.Encoder
 	decoder *decode.Decoder
@@ -157,13 +239,16 @@ func (s *sink) frame(channel byte, data []byte) {
 	s.nmeaHub.Publish(text)
 
 	wantJSON := s.stdout != nil && s.stdoutJSON
-	if wantJSON || s.jsonHub.Clients() > 0 {
+	if wantJSON || s.table != nil || s.jsonHub.Clients() > 0 {
 		rec := decode.Record{Channel: string(channel), NMEA: sentences, Message: s.decoder.Decode(data)}
 		rec.Type, rec.MMSI = decode.Header(data)
 		if s.now != nil {
 			rec.Time = s.now().UTC()
 		} else {
 			rec.Time = time.Now().UTC()
+		}
+		if s.table != nil {
+			s.table.Update(rec.Time, channel, rec.Type, rec.MMSI, rec.Message)
 		}
 		line := append(decode.JSON(rec), '\n')
 		s.jsonHub.Publish(line)

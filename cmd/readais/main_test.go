@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gdamore/tcell/v2"
+
 	"github.com/mik3y/readais/internal/aistest"
 )
 
@@ -347,6 +349,150 @@ func TestInterrupt(t *testing.T) {
 	}
 }
 
+// fakeTerminal is an in-memory terminal that can be read while the
+// program draws on it, which tcell's simulation screen alone does not allow.
+type fakeTerminal struct {
+	tcell.SimulationScreen
+	mu sync.Mutex
+}
+
+func newFakeTerminal() *fakeTerminal {
+	return &fakeTerminal{SimulationScreen: tcell.NewSimulationScreen("UTF-8")}
+}
+
+func (f *fakeTerminal) Init() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.SimulationScreen.Init()
+}
+
+func (f *fakeTerminal) Show() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.SimulationScreen.Show()
+}
+
+func (f *fakeTerminal) Sync() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.SimulationScreen.Sync()
+}
+
+func (f *fakeTerminal) Fini() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.SimulationScreen.Fini()
+}
+
+// text returns what the terminal is showing.
+func (f *fakeTerminal) text() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cells, w, _ := f.GetContents()
+	var sb strings.Builder
+	for i, c := range cells {
+		if len(c.Runes) > 0 {
+			sb.WriteRune(c.Runes[0])
+		}
+		if (i+1)%w == 0 {
+			sb.WriteByte('\n')
+		}
+	}
+	return sb.String()
+}
+
+// TestTUI decodes a capture into the full-screen display, checks what it
+// shows and then quits it from the keyboard.
+func TestTUI(t *testing.T) {
+	screen := newFakeTerminal()
+	testScreen = screen
+	defer func() { testScreen = nil }()
+
+	var stdout bytes.Buffer
+	stderr := &syncBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- run(context.Background(), []string{
+			"-iq-file", writeIQFile(t), "-sample-rate", "288000",
+			"-format", "tui", "-location", "47.6,-122.33",
+		}, nil, &stdout, stderr)
+	}()
+
+	// Both messages are decoded within moments; the display then redraws
+	// twice a second.
+	wants := []string{"2 vessels", "477553000", "Moored", "47.5828°N 122.3458°W", "nm SW",
+		"369190000", "MT.MITCHELL", "SEATTLE", "End of input"}
+	var text string
+	widened := false
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		text = screen.text()
+		if !widened && strings.Contains(text, "readais") {
+			// The simulated terminal starts at 80 columns, which is too
+			// narrow for every column. Widen it once the display is up.
+			screen.SetSize(140, 20)
+			widened = true
+		}
+		missing := ""
+		for _, want := range wants {
+			if !strings.Contains(text, want) {
+				missing = want
+			}
+		}
+		if missing == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%q never appeared on screen:\n%s\nstderr: %s", missing, text, stderr.String())
+		}
+	}
+
+	screen.InjectKey(tcell.KeyRune, 'q', tcell.ModNone)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("q did not quit")
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("the display mode also printed: %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "2 messages received") {
+		t.Errorf("no summary after the display closed: %q", stderr.String())
+	}
+}
+
+// TestTUIInterrupted checks that a signal closes the display while the
+// input is still open.
+func TestTUIInterrupted(t *testing.T) {
+	screen := newFakeTerminal()
+	testScreen = screen
+	defer func() { testScreen = nil }()
+
+	stdin, feed := io.Pipe()
+	defer feed.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, []string{"-iq-file", "-", "-format", "tui"}, stdin, io.Discard, io.Discard)
+	}()
+	for deadline := time.Now().Add(10 * time.Second); !strings.Contains(screen.text(), "Nothing heard yet"); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("display never came up:\n%s", screen.text())
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("interrupted run returned %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("still running after being interrupted")
+	}
+}
+
 func TestBadUsage(t *testing.T) {
 	for _, args := range [][]string{
 		{"-no-such-flag"},
@@ -356,6 +502,10 @@ func TestBadUsage(t *testing.T) {
 		{"-gain", "loud"},
 		{"-audio-layout", "abc"},
 		{"-daemon"},
+		{"-daemon", "-listen", ":0", "-format", "tui"},
+		{"-location", "somewhere"},
+		{"-location", "95,10"},
+		{"-max-age", "0s"},
 	} {
 		stdout, stderr, err := readais(t, nil, args...)
 		if err == nil {
