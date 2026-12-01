@@ -26,16 +26,27 @@ RECORDINGS := \
 	rtlfm-2018-07-15-take1.a.s16le-48k.raw=2018-07-15-test-161975000-p51-g30-s48k.raw \
 	rtlfm-2018-07-15-take2.a.s16le-48k.raw=2018-07-15-test-161975001-p51-g30-s48k.raw
 
-.PHONY: help build build-pure test test-recordings recordings clean-recordings
+# The version reported by `readais -version`: the latest tag, plus how far
+# past it the working tree is. Release builds pass VERSION explicitly.
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+GOFLAGS_BUILD := -trimpath -ldflags "-X main.version=$(VERSION)"
+
+PREFIX ?= /usr/local
+
+.PHONY: help build build-pure install test test-recordings recordings clean-recordings
 
 help: ## List the available tasks
 	@awk -F ':.*## ' '/^[a-z-]+:.*## / {printf "%-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 build: ## Build the readais binary
-	go build -o readais ./cmd/readais
+	go build $(GOFLAGS_BUILD) -o readais ./cmd/readais
 
 build-pure: ## Build without librtlsdr: no C compiler needed, but no direct RTL-SDR access
-	CGO_ENABLED=0 go build -o readais ./cmd/readais
+	CGO_ENABLED=0 go build $(GOFLAGS_BUILD) -o readais ./cmd/readais
+
+install: ## Install the binary built by `make build` under PREFIX (default /usr/local)
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -m 755 readais "$(DESTDIR)$(PREFIX)/bin/readais"
 
 test: ## Run the fast tests (recording tests skip themselves if nothing is fetched)
 	go test ./...
