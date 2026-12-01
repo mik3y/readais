@@ -198,15 +198,3 @@ func (c *Channel) span(dataBytes, delay int) Span {
 	}
 	return Span{Start: start, End: end, Level: (lo + hi) / 2}
 }
-
-// plausible rejects frames that passed the CRC but cannot be AIS messages.
-// With several decoders chewing on noise a 16-bit CRC alone lets through the
-// occasional piece of junk; these checks remove nearly all of it.
-func plausible(data []byte) bool {
-	// The shortest AIS messages (types 7, 10, 13) are 72 bits.
-	if len(data) < 9 {
-		return false
-	}
-	msgType := data[0] >> 2
-	return msgType >= 1 && msgType <= 27
-}
