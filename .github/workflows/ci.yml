@@ -19,8 +19,8 @@ jobs:
         # The oldest Go the module supports, and the newest.
         go: ["1.26", "stable"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
 
@@ -50,13 +50,13 @@ jobs:
     env:
       CGO_ENABLED: "0"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: stable
       # The recordings are fetched from a pinned commit of another
       # project, so the Makefile is the whole cache key.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: testdata/recordings
           key: recordings-${{ hashFiles('Makefile') }}
