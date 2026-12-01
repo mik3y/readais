@@ -45,6 +45,10 @@ jobs:
   recordings:
     name: Decode sample recordings
     runs-on: ubuntu-latest
+    # Decoding files needs no radio, so build without librtlsdr rather
+    # than install it here.
+    env:
+      CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
