@@ -32,7 +32,7 @@ func receive(t *testing.T, rate int, iq []byte) []frame {
 		t.Fatal(err)
 	}
 	var got []frame
-	r.OnFrame = func(ch byte, data []byte) { got = append(got, frame{ch, bytes.Clone(data)}) }
+	r.OnFrame = func(f demod.Frame) { got = append(got, frame{f.Channel, bytes.Clone(f.Data)}) }
 	for len(iq) > 0 {
 		n := min(2*4099, len(iq))
 		r.ProcessU8(iq[:n])
@@ -86,7 +86,7 @@ func TestFrequencyError(t *testing.T) {
 			r, _ := demod.NewReceiver(rate)
 			r.AFC = false
 			var got []frame
-			r.OnFrame = func(ch byte, data []byte) { got = append(got, frame{ch, bytes.Clone(data)}) }
+			r.OnFrame = func(f demod.Frame) { got = append(got, frame{f.Channel, bytes.Clone(f.Data)}) }
 			r.ProcessU8(sig.U8())
 			expect(t, got, frame{'A', msg1}, frame{'A', msg5})
 		})
@@ -125,7 +125,7 @@ func TestAFC(t *testing.T) {
 			t.Fatal(err)
 		}
 		var got []frame
-		r.OnFrame = func(ch byte, data []byte) { got = append(got, frame{ch, bytes.Clone(data)}) }
+		r.OnFrame = func(f demod.Frame) { got = append(got, frame{f.Channel, bytes.Clone(f.Data)}) }
 		for rest := iq; len(rest) > 0; {
 			n := min(chunk, len(rest))
 			r.ProcessU8(rest[:n])
@@ -155,7 +155,7 @@ func TestAFC(t *testing.T) {
 	r, _ := demod.NewReceiver(rate)
 	r.AFC = false
 	var got []frame
-	r.OnFrame = func(ch byte, data []byte) { got = append(got, frame{ch, bytes.Clone(data)}) }
+	r.OnFrame = func(f demod.Frame) { got = append(got, frame{f.Channel, bytes.Clone(f.Data)}) }
 	r.ProcessU8(iq)
 	r.Flush()
 	if len(got) > 1 {
@@ -163,6 +163,69 @@ func TestAFC(t *testing.T) {
 	}
 	if _, ok := r.FrequencyError(); ok {
 		t.Error("reports a tuner error with AFC off")
+	}
+}
+
+func TestSignalMeasurements(t *testing.T) {
+	// A strong and a weak transmission, each a known distance off
+	// frequency, over a known amount of noise.
+	const rate = 288_000
+	sig := aistest.NewSignal(rate, rate)
+	sig.Add(aistest.Burst{Data: msg1, Start: rate / 2, Offset: -25000 + 400, Amplitude: 0.5})
+	sig.Add(aistest.Burst{Data: msg5, Start: rate * 7 / 10, Offset: 25000 - 300, Amplitude: 0.05})
+	sig.AddNoise(0.01, rand.New(rand.NewSource(8)))
+
+	r, _ := demod.NewReceiver(rate)
+	r.AFC = false
+	var got []demod.Signal
+	r.OnFrame = func(f demod.Frame) {
+		if f.Signal == nil {
+			t.Fatal("frame has no signal measurements")
+		}
+		got = append(got, *f.Signal)
+	}
+	r.ProcessU8(sig.U8())
+	r.Flush()
+	noiseA, noiseB := r.Noise()
+	if len(got) != 2 {
+		t.Fatalf("got %d frames, want 2", len(got))
+	}
+
+	// An amplitude of 0.5 is a power of 0.25, or -6 dBFS; 0.05 is 20 dB
+	// less. Noise of 0.01 per component across the 288 kHz sampled comes
+	// to about -51 dBFS in the roughly 17 kHz the channel filter passes.
+	for i, want := range []demod.Signal{
+		{Level: -6, Noise: -51, FreqError: 400},
+		{Level: -26, Noise: -51, FreqError: -300},
+	} {
+		g := got[i]
+		if math.Abs(g.Level-want.Level) > 1 || math.Abs(g.Noise-want.Noise) > 2 || math.Abs(g.FreqError-want.FreqError) > 100 {
+			t.Errorf("frame %d: got %+v, want about %+v", i, g, want)
+		}
+		if math.Abs(g.SNR()-(want.Level-want.Noise)) > 2.5 {
+			t.Errorf("frame %d: SNR %.1f dB", i, g.SNR())
+		}
+	}
+	if math.Abs(noiseA+51) > 2 || math.Abs(noiseB+51) > 2 {
+		t.Errorf("noise floors %.1f and %.1f dBFS, want about -51", noiseA, noiseB)
+	}
+
+	// With correction on, the tuner's share of the error is still
+	// reported: the figure is where the transmission really was.
+	sig = aistest.NewSignal(rate, rate/2)
+	sig.Add(aistest.Burst{Data: msg5, Start: rate / 4, Offset: -25000 + 5000, Amplitude: 0.3})
+	sig.AddNoise(0.01, rand.New(rand.NewSource(9)))
+	r, _ = demod.NewReceiver(rate)
+	got = nil
+	r.OnFrame = func(f demod.Frame) {
+		if f.Signal != nil {
+			got = append(got, *f.Signal)
+		}
+	}
+	r.ProcessU8(sig.U8())
+	r.Flush()
+	if len(got) != 1 || math.Abs(got[0].FreqError-5000) > 100 {
+		t.Errorf("with AFC: got %+v, want one frame 5000 Hz off", got)
 	}
 }
 

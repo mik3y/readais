@@ -2,6 +2,7 @@ package demod
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/mik3y/readais/internal/dsp"
 )
@@ -17,25 +18,52 @@ const (
 	DefaultSampleRate = 1_536_000
 )
 
+// Frame is one received message and what is known about its signal.
+type Frame struct {
+	Channel byte // 'A' or 'B'
+	Data    []byte
+	// Signal describes the transmission. It is nil for the first tenth
+	// of a second of a stream, before the noise level is known.
+	Signal *Signal
+}
+
+// Signal describes the radio signal a message arrived on.
+type Signal struct {
+	// Level is the power of the transmission in dB relative to the
+	// strongest signal the tuner can represent (dBFS), so always negative.
+	Level float64
+	// Noise is the power in the channel when nobody is transmitting, in
+	// the same units. Level minus Noise is the signal-to-noise ratio.
+	Noise float64
+	// FreqError is how far from the channel's frequency the transmission
+	// appeared, in Hz, before any correction. It is the tuner's error
+	// plus the transmitter's.
+	FreqError float64
+}
+
+// SNR returns the signal-to-noise ratio in dB.
+func (s *Signal) SNR() float64 { return s.Level - s.Noise }
+
 // Receiver decodes both AIS channels from IQ samples centred on CenterFreq.
 //
 // Each channel is shifted to baseband and decimated to AudioRate, corrected
 // for the tuner's frequency error, filtered to the channel width,
 // FM-demodulated and handed to a Channel.
 type Receiver struct {
-	// OnFrame receives each valid frame and the channel ('A' or 'B') it
-	// arrived on. The slice is only valid during the call.
-	OnFrame func(channel byte, data []byte)
+	// OnFrame receives each valid frame. Its Data is only valid during
+	// the call.
+	OnFrame func(Frame)
 
 	// AFC enables automatic frequency correction: the tuner's error is
 	// measured from the signals themselves and removed. It is on by
 	// default.
 	AFC bool
 
-	rate  int
-	iq    []complex64
-	chans [2]*iqChannel
-	tuner tunerTracker
+	rate     int
+	flushing bool
+	iq       []complex64
+	chans    [2]*iqChannel
+	tuner    tunerTracker
 }
 
 type iqChannel struct {
@@ -48,6 +76,15 @@ type iqChannel struct {
 
 	wide, tuned, base []complex64
 	audio             []float32
+	// power holds the instantaneous power of recent samples of base,
+	// indexed like Channel's sample numbers, for measuring a frame's
+	// level after it has been decoded.
+	power [historySize]float32
+	n     int
+	floor noiseFloor
+	// shift is the frequency correction being applied, in Hz.
+	shift float64
+
 	// held is the stretch of signal that has been measured but not yet
 	// corrected and decoded; see afcDelay.
 	held []complex64
@@ -90,9 +127,9 @@ func NewReceiver(sampleRate int) (*Receiver, error) {
 			held: make([]complex64, afcDelay, 2*afcDelay),
 		}
 		c.freq.onEstimate = r.tuner.add
-		c.dec.OnFrame = func(data []byte) {
+		c.dec.OnFrame = func(data []byte, at Span) {
 			if r.OnFrame != nil {
-				r.OnFrame(name, data)
+				r.OnFrame(Frame{Channel: name, Data: data, Signal: c.measure(at)})
 			}
 		}
 		r.chans[i] = c
@@ -120,9 +157,99 @@ func (r *Receiver) Process(iq []complex64) {
 			tuned = r.correct(c)
 		}
 		c.base = c.narrow.Process(tuned, c.base[:0])
-		c.audio = c.disc.Process(c.base, c.audio[:0])
-		c.dec.Process(c.audio)
+		// In pieces shorter than the power history, so that it still
+		// covers a frame when the decoder reports it.
+		for base := c.base; len(base) > 0; {
+			piece := base[:min(len(base), noiseBlock)]
+			base = base[len(piece):]
+			var sum float32
+			for _, x := range piece {
+				p := real(x)*real(x) + imag(x)*imag(x)
+				c.power[c.n%historySize] = p
+				c.n++
+				sum += p
+			}
+			// The silence padding the start and end of the stream is
+			// not noise; keep it, and the samples the filters smear
+			// it into, out of the estimate.
+			if c.n-len(piece) >= afcDelay+2*postFilterTaps && !r.flushing {
+				c.floor.add(float64(sum), len(piece))
+			}
+			c.audio = c.disc.Process(piece, c.audio[:0])
+			c.dec.Process(c.audio)
+		}
 	}
+}
+
+// measure describes the signal of a frame from where it was in the stream.
+func (c *iqChannel) measure(at Span) *Signal {
+	// The decoder's low-pass filter delays what it sees by half its
+	// length relative to the samples whose power was recorded.
+	const filterDelay = postFilterTaps / 2
+	start, end := max(at.Start-filterDelay, c.n-historySize, 0), at.End-filterDelay
+	noise := c.floor.level()
+	if end <= start || noise == 0 {
+		return nil // too early in the stream to have a noise level
+	}
+	var sum float64
+	for i := start; i < end; i++ {
+		sum += float64(c.power[i%historySize])
+	}
+	return &Signal{
+		Level: decibels(sum / float64(end-start)),
+		Noise: decibels(noise),
+		// The discriminator reads radians per sample.
+		FreqError: float64(at.Level)*AudioRate/(2*math.Pi) + c.shift,
+	}
+}
+
+func decibels(power float64) float64 {
+	return 10 * math.Log10(math.Max(power, 1e-12))
+}
+
+// noiseFloor estimates the power in a channel when nobody is transmitting.
+//
+// AIS channels are idle most of the time, so the quietest stretch seen
+// recently is a fair measure of the noise. The minimum is taken over two
+// alternating periods, which lets the estimate rise again if the noise
+// does.
+type noiseFloor struct {
+	sum     float64
+	n       int
+	blocks  int
+	current float64 // quietest block of the period under way
+	last    float64 // quietest block of the period before
+}
+
+const (
+	noiseBlock  = AudioRate / 100 // 10 ms: shorter than a transmission
+	noisePeriod = 300             // blocks per period: 3 s
+)
+
+func (f *noiseFloor) add(sum float64, n int) {
+	f.sum += sum
+	f.n += n
+	if f.n < noiseBlock {
+		return
+	}
+	mean := f.sum / float64(f.n)
+	f.sum, f.n = 0, 0
+	if f.blocks == 0 || mean < f.current {
+		f.current = mean
+	}
+	if f.blocks++; f.blocks == noisePeriod {
+		f.last, f.current, f.blocks = f.current, 0, 0
+	}
+}
+
+func (f *noiseFloor) level() float64 {
+	switch {
+	case f.blocks == 0:
+		return f.last
+	case f.last == 0:
+		return f.current
+	}
+	return math.Min(f.current, f.last)
 }
 
 // Flush pushes through whatever the receiver is still holding, by feeding
@@ -130,7 +257,9 @@ func (r *Receiver) Process(iq []complex64) {
 // of a recording can be left undecoded inside the filters.
 func (r *Receiver) Flush() {
 	silence := make([]complex64, r.rate/AudioRate*(2*afcDelay+AudioRate/20))
+	r.flushing = true
 	r.Process(silence)
+	r.flushing = false
 }
 
 // correct measures the frequency error in c.wide and returns earlier
@@ -148,12 +277,19 @@ func (r *Receiver) correct(c *iqChannel) []complex64 {
 	done := 0
 	for len(c.held)-done >= afcDelay+afcHop {
 		c.freq.process(c.held[done+afcDelay : done+afcDelay+afcHop])
-		c.correct.SetShift(-r.tuner.offset / AudioRate)
+		c.shift = r.tuner.offset
+		c.correct.SetShift(-c.shift / AudioRate)
 		c.tuned = c.correct.Process(c.held[done:done+afcHop], c.tuned)
 		done += afcHop
 	}
 	c.held = c.held[:copy(c.held, c.held[done:])]
 	return c.tuned
+}
+
+// Noise returns the noise level on each channel in dBFS: the power
+// present when nobody is transmitting.
+func (r *Receiver) Noise() (a, b float64) {
+	return decibels(r.chans[0].floor.level()), decibels(r.chans[1].floor.level())
 }
 
 // FrequencyError returns the tuner's measured frequency error in Hz, which

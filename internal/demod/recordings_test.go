@@ -91,7 +91,7 @@ func decodeRecording(t *testing.T, path string) int {
 	decoders := make([]*demod.Channel, audio.Format.Channels)
 	for i := range decoders {
 		decoders[i] = demod.NewChannel()
-		decoders[i].OnFrame = func([]byte) { frames++ }
+		decoders[i].OnFrame = func([]byte, demod.Span) { frames++ }
 	}
 	var block [][]float32
 	for {

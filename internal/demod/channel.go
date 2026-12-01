@@ -26,6 +26,12 @@ const (
 	midWindow = 12 * samplesPerSymbol
 	// trailDelay is how far behind the newest sample slicer 2 decides.
 	trailDelay = 2 * samplesPerSymbol
+	// postFilterTaps is the length of the post-detection filter.
+	postFilterTaps = 41
+	// historySize is how many samples are kept for looking back at a
+	// frame once it has been decoded. The longest frame lasts five slots,
+	// which is 6400 samples.
+	historySize = 8192
 	// dedupeSamples is how long an identical frame is suppressed: one slot.
 	dedupeSamples = AudioRate * 2 / 75
 )
@@ -38,20 +44,34 @@ const (
 // thresholds, and the CRC picks the winners. Identical frames found by more
 // than one decoder are reported once.
 type Channel struct {
-	// OnFrame receives the data bytes of each valid frame. The slice is
-	// only valid during the call.
-	OnFrame func(data []byte)
+	// OnFrame receives the data bytes of each valid frame, and where in
+	// the stream it was. The slice is only valid during the call.
+	OnFrame func(data []byte, at Span)
 
 	lpf      *dsp.FIR
 	filtered []float32
 
 	n    int                // samples processed
 	ring [midWindow]float32 // most recent filtered samples
+	// history holds a longer stretch of filtered samples, enough for the
+	// longest frame, indexed by sample number modulo its length.
+	history [historySize]float32
 
 	zero, trail, centre [samplesPerSymbol]phase
 
 	recent [4]recentFrame
 	next   int
+}
+
+// Span says which samples a frame occupied.
+type Span struct {
+	// Start and End are sample numbers, counted from the first sample
+	// given to Process. They cover the frame's data and checksum.
+	Start, End int
+	// Level is the value midway between the frame's two tones, in the
+	// units of the input. For a discriminator that is the frequency the
+	// transmission was centred on.
+	Level float32
 }
 
 // phase is a decoder locked to one sampling phase.
@@ -72,12 +92,14 @@ func NewChannel() *Channel {
 		// 5 kHz of the discriminator output; everything above is noise. The
 		// length and cutoff were chosen by sweeping them against the sample
 		// recordings (see recordings_test.go).
-		lpf: dsp.NewFIR(dsp.LowPass(41, 6000.0/AudioRate)),
+		lpf: dsp.NewFIR(dsp.LowPass(postFilterTaps, 6000.0/AudioRate)),
 	}
+	// Each slicer decides a sample that is a different distance behind
+	// the newest one, which is needed to place its frames in the stream.
 	for i := range c.zero {
-		c.zero[i].OnFrame = c.frame
-		c.trail[i].OnFrame = c.frame
-		c.centre[i].OnFrame = c.frame
+		c.zero[i].OnFrame = func(data []byte) { c.frame(data, 0) }
+		c.trail[i].OnFrame = func(data []byte) { c.frame(data, trailDelay) }
+		c.centre[i].OnFrame = func(data []byte) { c.frame(data, midWindow/2) }
 	}
 	return c
 }
@@ -87,6 +109,7 @@ func (c *Channel) Process(samples []float32) {
 	c.filtered = c.lpf.Process(samples, c.filtered[:0])
 	for _, v := range c.filtered {
 		p := c.n % samplesPerSymbol
+		c.history[c.n%historySize] = v
 
 		// Slicer 1: threshold at zero. Right when the tuner is on
 		// frequency, and unaffected by noise around the burst.
@@ -135,7 +158,9 @@ func (p *phase) push(level bool) {
 	p.level = level
 }
 
-func (c *Channel) frame(data []byte) {
+// frame handles a frame that passed its CRC. delay is how many samples
+// behind the newest one its final bit was decided.
+func (c *Channel) frame(data []byte, delay int) {
 	if !plausible(data) {
 		return
 	}
@@ -150,8 +175,28 @@ func (c *Channel) frame(data []byte) {
 	r.data = append(r.data[:0], data...)
 	r.at = c.n
 	if c.OnFrame != nil {
-		c.OnFrame(data)
+		c.OnFrame(data, c.span(len(data), delay))
 	}
+}
+
+// span works out where a frame that has just ended was.
+func (c *Channel) span(dataBytes, delay int) Span {
+	// The frame is recognised on the last bit of its end flag. Before the
+	// flag's eight bits come the checksum and the data. Stuffed bits make
+	// the true start slightly earlier than this; no matter.
+	end := c.n - delay - 8*samplesPerSymbol
+	start := end - (dataBytes+2)*8*samplesPerSymbol
+	start = max(start, c.n-historySize+1, 0)
+	lo, hi := c.history[start%historySize], c.history[start%historySize]
+	for i := start; i < end; i++ {
+		v := c.history[i%historySize]
+		if v < lo {
+			lo = v
+		} else if v > hi {
+			hi = v
+		}
+	}
+	return Span{Start: start, End: end, Level: (lo + hi) / 2}
 }
 
 // plausible rejects frames that passed the CRC but cannot be AIS messages.
