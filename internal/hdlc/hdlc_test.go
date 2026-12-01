@@ -92,3 +92,122 @@ func TestAbortAndGarbage(t *testing.T) {
 		t.Fatalf("got %x", frames)
 	}
 }
+
+// softFrame encodes data and returns the on-air bits with a confidence for
+// each, as a demodulator would supply.
+func softFrame(data []byte) (bits []byte, conf []float32) {
+	bits = Encode(data)
+	bits = append(bits, 0, 1) // something after the closing flag
+	conf = make([]float32, len(bits))
+	for i := range conf {
+		conf[i] = 1
+	}
+	return bits, conf
+}
+
+// wrongSample simulates one sample decided wrongly: because each bit
+// compares two samples, the bit ending at i and the one after both flip.
+// The decision is marked as a doubtful one.
+func wrongSample(bits []byte, conf []float32, i int, confidence float32) {
+	bits[i] ^= 1
+	bits[i+1] ^= 1
+	conf[i] = confidence
+}
+
+func TestRepair(t *testing.T) {
+	data := []byte("a frame of twenty-one")
+	run := func(bits []byte, conf []float32, repair bool) (clean, repaired [][]byte) {
+		d := Deframer{
+			OnFrame:    func(f []byte) { clean = append(clean, bytes.Clone(f)) },
+			OnRepaired: func(f []byte) { repaired = append(repaired, bytes.Clone(f)) },
+		}
+		if repair {
+			d.Repair = func([]byte) bool { return true }
+		}
+		for i, b := range bits {
+			d.PushSoft(b, conf[i])
+		}
+		return
+	}
+	// The frame's own bits start after the 24-bit preamble and the flag.
+	const start = 32
+
+	// An undamaged frame is delivered as usual, not as a repair.
+	bits, conf := softFrame(data)
+	if clean, repaired := run(bits, conf, true); len(clean) != 1 || len(repaired) != 0 || !bytes.Equal(clean[0], data) {
+		t.Fatalf("undamaged: %d clean, %d repaired", len(clean), len(repaired))
+	}
+
+	// One wrong sample, anywhere in the frame, is put right.
+	for _, at := range []int{start, start + 1, start + 57, start + 100, len(bits) - 13} {
+		bits, conf = softFrame(data)
+		wrongSample(bits, conf, at, 0.1)
+		clean, repaired := run(bits, conf, true)
+		if len(clean) != 0 || len(repaired) != 1 || !bytes.Equal(repaired[0], data) {
+			t.Errorf("wrong sample at %d: %d clean, %d repaired", at, len(clean), len(repaired))
+		}
+		// With repair off the frame is simply lost.
+		if clean, repaired := run(bits, conf, false); len(clean)+len(repaired) != 0 {
+			t.Errorf("wrong sample at %d: delivered with repair off", at)
+		}
+	}
+
+	// It need not be the single weakest decision, only among the weakest.
+	bits, conf = softFrame(data)
+	wrongSample(bits, conf, start+40, 0.3)
+	conf[start+10], conf[start+90] = 0.1, 0.2 // doubtful but right
+	if _, repaired := run(bits, conf, true); len(repaired) != 1 || !bytes.Equal(repaired[0], data) {
+		t.Errorf("error at the third weakest decision was not repaired")
+	}
+
+	// An error where the decoder was confident is beyond repair, as are
+	// two errors.
+	bits, conf = softFrame(data)
+	wrongSample(bits, conf, start+40, 1)
+	for i := 0; i < 6; i++ {
+		conf[start+60+i] = 0.1
+	}
+	if clean, repaired := run(bits, conf, true); len(clean)+len(repaired) != 0 {
+		t.Error("an error among confident decisions was repaired")
+	}
+	bits, conf = softFrame(data)
+	wrongSample(bits, conf, start+40, 0.1)
+	wrongSample(bits, conf, start+80, 0.1)
+	if clean, repaired := run(bits, conf, true); len(clean)+len(repaired) != 0 {
+		t.Error("two errors were repaired")
+	}
+
+	// The Repair function can veto.
+	bits, conf = softFrame(data)
+	wrongSample(bits, conf, start+40, 0.1)
+	d := Deframer{Repair: func([]byte) bool { return false }}
+	d.OnRepaired = func([]byte) { t.Error("a vetoed repair was delivered") }
+	for i, b := range bits {
+		d.PushSoft(b, conf[i])
+	}
+}
+
+func TestRepairAcrossStuffing(t *testing.T) {
+	// Five 1s in a row are followed by a stuffed 0. A wrong sample there
+	// changes where the stuffing falls, so the repaired bits have to be
+	// destuffed again from scratch.
+	data := []byte{0x1F, 0xF8, 0x3E, 0x7C, 0xFF, 0x00, 0x1F, 0xAA, 0x55}
+	clean, _ := softFrame(data)
+	for at := 32; at < len(clean)-11; at++ {
+		bits, conf := softFrame(data)
+		wrongSample(bits, conf, at, 0.1)
+		var got []byte
+		d := Deframer{Repair: func([]byte) bool { return true }}
+		d.OnFrame = func(f []byte) { got = bytes.Clone(f) }
+		d.OnRepaired = func(f []byte) { got = bytes.Clone(f) }
+		for i, b := range bits {
+			d.PushSoft(b, conf[i])
+		}
+		// A wrong sample can also happen to make a flag or an abort in
+		// the middle of the frame, which ends it early; those are lost.
+		// But whatever is delivered must be the original.
+		if got != nil && !bytes.Equal(got, data) {
+			t.Fatalf("wrong sample at %d: repaired to %x", at, got)
+		}
+	}
+}

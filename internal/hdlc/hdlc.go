@@ -46,10 +46,32 @@ type Deframer struct {
 	// whose CRC checks out. The slice is only valid during the call.
 	OnFrame func(data []byte)
 
+	// Repair, if set, enables error correction. When a frame fails its
+	// CRC, the Deframer flips each of the few decisions it was least sure
+	// of in turn, looking for exactly one variant that passes. Each
+	// passing variant is offered to Repair, which says whether to accept
+	// it; this is the place to apply any other test of plausibility.
+	// Confidence must be supplied through PushSoft.
+	Repair func(data []byte) bool
+	// OnRepaired receives frames recovered that way, in place of OnFrame.
+	//
+	// A repaired frame is slightly less certain than one that passed as
+	// received. Any 16-bit pattern passes the CRC once in 65,536 tries,
+	// and repair makes a handful of tries per failed frame where there
+	// was one before. Trying more, such as pairs of flips, recovers more
+	// frames but soon produces wrong ones at a rate that shows.
+	OnRepaired func(data []byte)
+
 	inFrame bool
 	ones    int    // length of the current run of 1 bits
 	bits    []byte // frame bits collected so far, one per element
 	scratch []byte
+
+	// For repair: every bit since the opening flag as it arrived, stuffed
+	// bits included, and how confident each decision was.
+	raw  []byte
+	conf []float32
+	work []byte
 }
 
 // Reset drops any partial frame, for example when the signal is lost.
@@ -57,6 +79,22 @@ func (d *Deframer) Reset() {
 	d.inFrame = false
 	d.ones = 0
 	d.bits = d.bits[:0]
+}
+
+// PushSoft feeds one bit together with a measure of how reliable the
+// decision behind it was: the distance of the sample from the slicing
+// threshold. Only the order of confidences matters, not their scale.
+//
+// The bit is the NRZI-decoded one, which compares two consecutive samples;
+// confidence belongs to the newer of them. A sample decided wrongly
+// therefore corrupts this bit and the next, and that pair is what repair
+// flips.
+func (d *Deframer) PushSoft(bit byte, confidence float32) {
+	if d.Repair != nil && d.inFrame {
+		d.raw = append(d.raw, bit)
+		d.conf = append(d.conf, confidence)
+	}
+	d.Push(bit)
 }
 
 // Push feeds one bit (0 or 1).
@@ -81,10 +119,14 @@ func (d *Deframer) Push(bit byte) {
 		// 0 111111 0: a flag. It closes the current frame and opens the
 		// next. The frame buffer ends with the flag's leading 0 and six 1s.
 		if d.inFrame && len(d.bits) >= 7 {
-			d.finish(d.bits[:len(d.bits)-7])
+			if !d.finish(d.bits[:len(d.bits)-7]) && d.Repair != nil && len(d.raw) > 8 {
+				// raw ends with the whole closing flag.
+				d.repair(len(d.raw) - 8)
+			}
 		}
 		d.inFrame = true
 		d.bits = d.bits[:0]
+		d.raw, d.conf = d.raw[:0], d.conf[:0]
 	case ones == 5:
 		// A stuffed 0: drop it.
 	case d.inFrame:
@@ -96,9 +138,20 @@ func (d *Deframer) Push(bit byte) {
 	}
 }
 
-func (d *Deframer) finish(bits []byte) {
+// finish checks a complete frame and reports whether it was valid.
+func (d *Deframer) finish(bits []byte) bool {
+	data, ok := d.check(bits)
+	if ok && d.OnFrame != nil {
+		d.OnFrame(data)
+	}
+	return ok
+}
+
+// check packs destuffed frame bits into bytes and verifies the CRC. It
+// returns the data bytes without the FCS.
+func (d *Deframer) check(bits []byte) ([]byte, bool) {
 	if len(bits)%8 != 0 || len(bits) < MinFrameBytes*8 {
-		return
+		return nil, false
 	}
 	buf := d.scratch[:0]
 	for i := 0; i < len(bits); i += 8 {
@@ -111,11 +164,85 @@ func (d *Deframer) finish(bits []byte) {
 	d.scratch = buf
 	n := len(buf) - 2
 	if CRC(buf[:n]) != uint16(buf[n])|uint16(buf[n+1])<<8 {
+		return nil, false
+	}
+	return buf[:n], true
+}
+
+const (
+	// repairWeakest is how many of the least confident decisions are
+	// candidates for flipping. Most of the benefit comes from the first
+	// two or three.
+	repairWeakest = 4
+	// repairMinBits is the shortest frame, in raw bits, worth repairing.
+	repairMinBits = 40 + 16
+)
+
+// repair looks for the one variant of a failed frame that passes. The
+// frame is the first n elements of d.raw. A flipped bit can create or
+// remove a stuffed bit, so each variant is destuffed afresh.
+func (d *Deframer) repair(n int) {
+	if n < repairMinBits {
 		return
 	}
-	if d.OnFrame != nil {
-		d.OnFrame(buf[:n])
+	// The weakest decisions, weakest first. The last raw bit is left out
+	// because its pair would be the first bit of the closing flag.
+	var weak [repairWeakest]int
+	count := 0
+	for i := 0; i < n-1; i++ {
+		j := count
+		for j > 0 && d.conf[i] < d.conf[weak[j-1]] {
+			j--
+		}
+		if j >= repairWeakest {
+			continue
+		}
+		count = min(count+1, repairWeakest)
+		copy(weak[j+1:count], weak[j:count-1])
+		weak[j] = i
 	}
+
+	var found []byte
+	matches := 0
+	for _, i := range weak[:count] {
+		// One wrong sample corrupts the bit it ends and the bit it starts.
+		d.raw[i] ^= 1
+		d.raw[i+1] ^= 1
+		if bits, ok := destuff(d.raw[:n], d.work[:0]); ok {
+			d.work = bits
+			if data, ok := d.check(bits); ok && d.Repair(data) {
+				matches++
+				found = append(found[:0], data...)
+			}
+		}
+		d.raw[i] ^= 1
+		d.raw[i+1] ^= 1
+	}
+	// More than one way to make the frame valid means none can be trusted.
+	if matches == 1 && d.OnRepaired != nil {
+		d.OnRepaired(found)
+	}
+}
+
+// destuff removes the stuffed 0 after every run of five 1s, appending the
+// result to out. It fails if the bits contain a longer run, which cannot
+// occur inside a frame.
+func destuff(raw, out []byte) ([]byte, bool) {
+	ones := 0
+	for _, bit := range raw {
+		if bit != 0 {
+			if ones++; ones > 5 {
+				return nil, false
+			}
+			out = append(out, 1)
+			continue
+		}
+		if ones < 5 {
+			out = append(out, 0)
+		}
+		ones = 0
+	}
+	return out, true
 }
 
 // Encode builds the on-air bit sequence for a frame: preamble, start flag,
