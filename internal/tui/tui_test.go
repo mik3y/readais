@@ -1,0 +1,274 @@
+package tui
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	ais "github.com/BertoldVdb/go-ais"
+	"github.com/gdamore/tcell/v2"
+
+	"github.com/mik3y/readais/internal/track"
+)
+
+var t0 = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+// harness runs a UI against an in-memory screen.
+type harness struct {
+	t      *testing.T
+	ui     *UI
+	screen tcell.SimulationScreen
+	table  *track.Table
+	now    time.Time
+	done   chan error
+	cancel context.CancelFunc
+}
+
+func start(t *testing.T, home *Position) *harness { return startSized(t, home, 130) }
+
+func startSized(t *testing.T, home *Position, width int) *harness {
+	t.Helper()
+	h := &harness{t: t, table: track.NewTable(), now: t0, done: make(chan error, 1)}
+	h.screen = tcell.NewSimulationScreen("UTF-8")
+	if err := h.screen.Init(); err != nil {
+		t.Fatal(err)
+	}
+	h.screen.SetSize(width, 24)
+	h.ui = New(h.table, Options{
+		Version: "test", Source: "a test", MaxAge: 10 * time.Minute, Home: home,
+		Screen: h.screen, Now: func() time.Time { return h.now },
+		Clients: func() int { return 2 },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	h.cancel = cancel
+	go func() { h.done <- h.ui.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-h.done:
+		case <-time.After(5 * time.Second):
+			t.Error("UI did not stop")
+		}
+	})
+	h.do(nil) // wait for the first draw, which is at the default size
+	h.screen.SetSize(width, 24)
+	h.do(nil)
+	return h
+}
+
+// do runs f on the UI goroutine, redraws, and returns the screen as text.
+func (h *harness) do(f func()) string {
+	h.t.Helper()
+	h.ui.app.QueueUpdateDraw(func() {
+		if f != nil {
+			f()
+		}
+		h.ui.refresh()
+	})
+	h.ui.app.QueueUpdateDraw(func() {}) // wait for the draw above
+	cells, w, _ := h.screen.GetContents()
+	var sb strings.Builder
+	for i, c := range cells {
+		if len(c.Runes) > 0 {
+			sb.WriteRune(c.Runes[0])
+		}
+		if (i+1)%w == 0 {
+			sb.WriteByte('\n')
+		}
+	}
+	return sb.String()
+}
+
+// press sends a key and returns the screen afterwards.
+func (h *harness) press(key tcell.Key, r rune) string {
+	h.t.Helper()
+	h.screen.InjectKey(key, r, tcell.ModNone)
+	// The key is handled asynchronously; give it a moment, then sync up.
+	time.Sleep(50 * time.Millisecond)
+	return h.do(nil)
+}
+
+// line returns the first screen line containing want.
+func line(t *testing.T, screen, want string) string {
+	t.Helper()
+	for _, l := range strings.Split(screen, "\n") {
+		if strings.Contains(l, want) {
+			return l
+		}
+	}
+	t.Fatalf("%q is not on screen:\n%s", want, screen)
+	return ""
+}
+
+func expect(t *testing.T, text string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(text, want) {
+			t.Errorf("%q is missing from:\n%s", want, text)
+		}
+	}
+}
+
+// populate adds a cargo ship under way, a moored tanker with no position
+// and a buoy.
+func populate(h *harness) {
+	pos := ais.PositionReport{Valid: true, Sog: 12.3, Cog: 204.5, TrueHeading: 203, Latitude: 37.9, Longitude: -122.5}
+	pos.MessageID, pos.UserID = 1, 366000001
+	h.table.Update(h.now, 'A', 1, 366000001, pos)
+	static := ais.ShipStaticData{Valid: true, Name: "EVER FORWARD", CallSign: "WXYZ", Type: 71, ImoNumber: 9850551,
+		Destination: "OAKLAND", Dimension: ais.FieldDimension{A: 200, B: 134, C: 20, D: 28}, MaximumStaticDraught: 12.5,
+		Eta: ais.FieldETA{Month: 12, Day: 2, Hour: 6, Minute: 30}}
+	static.MessageID, static.UserID = 5, 366000001
+	h.table.Update(h.now, 'B', 5, 366000001, static)
+
+	tanker := ais.ShipStaticData{Valid: true, Name: "ALASKAN [EXPLORER]", Type: 80}
+	tanker.MessageID, tanker.UserID = 5, 367000002
+	h.table.Update(h.now.Add(-8*time.Minute), 'A', 5, 367000002, tanker)
+
+	buoy := ais.AidsToNavigationReport{Valid: true, Name: "SF BUOY", Type: 14, Latitude: 37.75, Longitude: -122.69}
+	buoy.MessageID, buoy.UserID = 21, 993692001
+	h.table.Update(h.now.Add(-90*time.Second), 'A', 21, 993692001, buoy)
+}
+
+func TestEmptyScreen(t *testing.T) {
+	h := start(t, nil)
+	screen := h.do(nil)
+	expect(t, screen, "readais test", "a test", "0 vessels", "Nothing heard yet", "q quit", "2 clients")
+	if strings.Contains(screen, "Range") {
+		t.Errorf("range column shown without a home position:\n%s", screen)
+	}
+}
+
+func TestVesselRows(t *testing.T) {
+	h := start(t, &Position{Lat: 37.8, Lon: -122.4})
+	screen := h.do(func() { populate(h) })
+	t.Log("\n" + screen)
+
+	expect(t, screen, "3 vessels", "4 msgs", "A 3 · B 1")
+	expect(t, line(t, screen, "EVER FORWARD"),
+		"366000001", "Cargo", "Under way", "37.9000°N 122.5000°W", "nm NW", "12.3 kn", "204° ↙", "OAKLAND", "0s")
+	// Brackets in a name must not be taken for colour tags.
+	expect(t, line(t, screen, "ALASKAN"), "ALASKAN [EXPLORER]", "Tanker", "8m00s")
+	expect(t, line(t, screen, "SF BUOY"), "993692001", "Nav aid", "1m30s")
+
+	// Sorted by range by default when the receiver's position is known:
+	// the ship is nearer than the buoy, and the tanker has no position.
+	ship, buoy, tanker := strings.Index(screen, "EVER FORWARD"), strings.Index(screen, "SF BUOY"), strings.Index(screen, "ALASKAN")
+	if !(ship < buoy && buoy < tanker) {
+		t.Errorf("rows are not in range order:\n%s", screen)
+	}
+}
+
+func TestSortCycles(t *testing.T) {
+	h := start(t, nil)
+	screen := h.do(func() { populate(h) })
+	expect(t, screen, "s sort (name)")
+	if !(strings.Index(screen, "ALASKAN") < strings.Index(screen, "EVER FORWARD")) {
+		t.Errorf("rows are not in name order:\n%s", screen)
+	}
+	screen = h.press(tcell.KeyRune, 's')
+	expect(t, screen, "s sort (last heard)")
+	if !(strings.Index(screen, "EVER FORWARD") < strings.Index(screen, "SF BUOY") &&
+		strings.Index(screen, "SF BUOY") < strings.Index(screen, "ALASKAN")) {
+		t.Errorf("rows are not in order of last heard:\n%s", screen)
+	}
+	screen = h.press(tcell.KeyRune, 's')
+	expect(t, screen, "s sort (messages)")
+	// Range needs a home position, so the cycle skips it.
+	expect(t, h.press(tcell.KeyRune, 's'), "s sort (name)")
+}
+
+func TestDetailPane(t *testing.T) {
+	h := start(t, &Position{Lat: 37.8, Lon: -122.4})
+	h.do(func() { populate(h) })
+	screen := h.press(tcell.KeyEnter, 0)
+	t.Log("\n" + screen)
+	expect(t, screen, " EVER FORWARD ", "Call sign", "WXYZ", "9850551", "Cargo (71)", "334 × 48 m", "12.5 m",
+		"heading 203°", "ETA Dec 2 06:30 UTC", "2 msgs", "channel B")
+
+	// Moving the selection changes whose details are shown, and the
+	// selection then follows that vessel when the order changes.
+	screen = h.press(tcell.KeyDown, 0)
+	expect(t, screen, " SF BUOY ")
+	screen = h.press(tcell.KeyRune, 's') // re-sort by name
+	expect(t, screen, " SF BUOY ")
+
+	screen = h.press(tcell.KeyEscape, 0)
+	if strings.Contains(screen, "Call sign") {
+		t.Errorf("detail pane still open:\n%s", screen)
+	}
+}
+
+func TestNarrowTerminal(t *testing.T) {
+	h := startSized(t, &Position{Lat: 37.8, Lon: -122.4}, 72)
+	screen := h.do(func() { populate(h) })
+	t.Log("\n" + screen)
+	// The essentials stay; the least important columns make room.
+	expect(t, line(t, screen, "EVER FORWARD"), "366000001", "Cargo", "nm NW", "12.3 kn", "0s")
+	for _, gone := range []string{"Destination", "Msgs", "Status"} {
+		if strings.Contains(screen, gone) {
+			t.Errorf("column %q should have been dropped:\n%s", gone, screen)
+		}
+	}
+	for _, l := range strings.Split(screen, "\n") {
+		if strings.HasSuffix(strings.TrimRight(l, " "), "…") {
+			t.Errorf("row is cut off: %q", l)
+		}
+	}
+	// The detail pane stacks its two columns.
+	screen = h.press(tcell.KeyEnter, 0)
+	t.Log("\n" + screen)
+	expect(t, screen, "334 × 48 m", "heading 203°", "channel B")
+}
+
+func TestExpiryAndStatus(t *testing.T) {
+	h := start(t, nil)
+	h.do(func() { populate(h) })
+	h.ui.SetStatus("input ended")
+	screen := h.do(func() { h.now = h.now.Add(5 * time.Minute) })
+	// The tanker was last heard 13 minutes ago and the limit is 10.
+	expect(t, screen, "2 vessels", "input ended", "EVER FORWARD", "5m00s")
+	if strings.Contains(screen, "ALASKAN") {
+		t.Errorf("expired vessel still listed:\n%s", screen)
+	}
+}
+
+func TestQuit(t *testing.T) {
+	for name, key := range map[string]func(h *harness){
+		"q":      func(h *harness) { h.screen.InjectKey(tcell.KeyRune, 'q', tcell.ModNone) },
+		"ctrl-c": func(h *harness) { h.screen.InjectKey(tcell.KeyCtrlC, 0, tcell.ModNone) },
+		"cancel": func(h *harness) { h.cancel() },
+		"stop":   func(h *harness) { h.ui.Stop() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := start(t, nil)
+			h.do(nil)
+			key(h)
+			select {
+			case err := <-h.done:
+				if err != nil {
+					t.Error(err)
+				}
+				h.done <- nil // for the cleanup
+			case <-time.After(5 * time.Second):
+				t.Fatal("still running")
+			}
+		})
+	}
+}
+
+func TestFormatting(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		0: "0s", 59 * time.Second: "59s", 61 * time.Second: "1m01s", 3725 * time.Second: "1h02m", -time.Second: "0s",
+	} {
+		if got := age(d); got != want {
+			t.Errorf("age(%v) = %q, want %q", d, got, want)
+		}
+	}
+	for n, want := range map[int]string{0: "0", 999: "999", 1000: "1,000", 1234567: "1,234,567"} {
+		if got := commas(n); got != want {
+			t.Errorf("commas(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
