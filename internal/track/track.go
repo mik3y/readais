@@ -12,6 +12,8 @@ import (
 	"time"
 
 	ais "github.com/BertoldVdb/go-ais"
+
+	"github.com/mik3y/readais/internal/decode"
 )
 
 // Kind is the sort of station behind an MMSI.
@@ -61,6 +63,10 @@ type Vessel struct {
 	Heading      int // degrees true
 	HasHeading   bool
 
+	// Signal is the signal quality of the latest message, or nil if it
+	// is not known.
+	Signal *decode.Signal
+
 	FirstSeen time.Time
 	LastSeen  time.Time
 	Messages  int
@@ -97,7 +103,8 @@ func NewTable() *Table {
 
 // Update records one message. packet is the decoded message, or nil if it
 // could not be decoded; the station still counts as heard.
-func (t *Table) Update(now time.Time, channel byte, msgType int, mmsi uint32, packet ais.Packet) {
+// signal describes its radio signal, and may be nil.
+func (t *Table) Update(now time.Time, channel byte, msgType int, mmsi uint32, packet ais.Packet, signal *decode.Signal) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -125,6 +132,7 @@ func (t *Table) Update(now time.Time, channel byte, msgType int, mmsi uint32, pa
 	v.Messages++
 	v.LastType = msgType
 	v.Channel = channel
+	v.Signal = signal
 	v.apply(now, packet)
 }
 

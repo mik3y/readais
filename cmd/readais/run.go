@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"sync"
@@ -131,6 +132,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 				in.flush()
 			}
 			sink.flush()
+			if in.onStep != nil {
+				in.onStep()
+			}
 			if ctx.Err() != nil || err == io.EOF {
 				return nil
 			}
@@ -159,6 +163,24 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	// The display owns this goroutine and the receiver gets its own. Either
 	// one finishing ends the other, except that a recording running out
 	// leaves the display up for the results to be read.
+	// The receiver runs on another goroutine, so the display reads a copy
+	// of its state that is refreshed after every block of input.
+	var radio func() tui.Radio
+	if in.radio != nil {
+		var mu sync.Mutex
+		var latest tui.Radio
+		in.onStep = func() {
+			state := in.radio()
+			mu.Lock()
+			latest = state
+			mu.Unlock()
+		}
+		radio = func() tui.Radio {
+			mu.Lock()
+			defer mu.Unlock()
+			return latest
+		}
+	}
 	maxAge := cfg.maxAge
 	if !in.live {
 		// A recording is over in moments. Keep what it held on screen.
@@ -171,6 +193,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		Home:    cfg.location,
 		Screen:  testScreen,
 		Clients: func() int { return sink.nmeaHub.Clients() + sink.jsonHub.Clients() },
+		Radio:   radio,
 	})
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -229,7 +252,8 @@ type sink struct {
 	err   error // first failure writing to stdout
 }
 
-func (s *sink) frame(channel byte, data []byte) {
+func (s *sink) frame(f demod.Frame) {
+	channel, data := f.Channel, f.Data
 	s.count++
 	sentences := s.encoder.Encode(data, channel)
 
@@ -250,8 +274,16 @@ func (s *sink) frame(channel byte, data []byte) {
 		} else {
 			rec.Time = time.Now().UTC()
 		}
+		if f.Signal != nil {
+			rec.Signal = &decode.Signal{
+				Level:     math.Round(f.Signal.Level*10) / 10,
+				Noise:     math.Round(f.Signal.Noise*10) / 10,
+				SNR:       math.Round(f.Signal.SNR()*10) / 10,
+				FreqError: math.Round(f.Signal.FreqError),
+			}
+		}
 		if s.table != nil {
-			s.table.Update(rec.Time, channel, rec.Type, rec.MMSI, rec.Message)
+			s.table.Update(rec.Time, channel, rec.Type, rec.MMSI, rec.Message, rec.Signal)
 		}
 		line := append(decode.JSON(rec), '\n')
 		s.jsonHub.Publish(line)
@@ -279,10 +311,15 @@ type input struct {
 	live   bool // samples arrive in real time
 	device bool // a local RTL-SDR
 	// step reads and decodes one block, calling onFrame for each message.
-	step func(onFrame func(channel byte, data []byte)) error
+	step func(onFrame func(demod.Frame)) error
 	// flush decodes whatever is still held back once the input has ended.
 	// Optional.
 	flush func()
+	// radio reports the state of the receiver; nil for audio inputs, which
+	// have none. It must be called from the goroutine that calls step.
+	radio func() tui.Radio
+	// onStep, if set, is called after every step.
+	onStep func()
 }
 
 func openInput(cfg *config, stdin io.Reader) (*input, error) {
@@ -317,11 +354,17 @@ func openInput(cfg *config, stdin io.Reader) (*input, error) {
 	in.closer = r
 	rx.AFC = !cfg.noAFC
 	in.flush = rx.Flush
+	in.radio = func() tui.Radio {
+		var state tui.Radio
+		state.TunerError, state.TunerKnown = rx.FrequencyError()
+		state.NoiseA, state.NoiseB = rx.Noise()
+		return state
+	}
 
 	// About a sixth of a second of samples per block at the default rate.
 	buf := make([]byte, 1<<18)
 	held := 0 // 1 when the last read ended halfway through an I/Q pair
-	in.step = func(onFrame func(byte, []byte)) error {
+	in.step = func(onFrame func(demod.Frame)) error {
 		rx.OnFrame = onFrame
 		n, err := r.Read(buf[held:])
 		n += held
@@ -373,15 +416,15 @@ func openAudio(cfg *config, stdin io.Reader) (*input, error) {
 	if audio.Format.Channels == 1 && cfg.audioLayout == "b" {
 		names = []byte{'B'}
 	}
-	var onFrame func(byte, []byte)
+	var onFrame func(demod.Frame)
 	decoders := make([]*demod.Channel, audio.Format.Channels)
 	for i := range decoders {
 		name := names[i]
 		decoders[i] = demod.NewChannel()
-		decoders[i].OnFrame = func(data []byte) { onFrame(name, data) }
+		decoders[i].OnFrame = func(data []byte, _ demod.Span) { onFrame(demod.Frame{Channel: name, Data: data}) }
 	}
 	var block [][]float32
-	in.step = func(f func(byte, []byte)) error {
+	in.step = func(f func(demod.Frame)) error {
 		onFrame = f
 		var err error
 		block, err = audio.Read(8192, block)

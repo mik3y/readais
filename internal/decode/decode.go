@@ -22,10 +22,28 @@ type Record struct {
 	MMSI uint32 `json:"mmsi"`
 	// NMEA holds the same message as AIVDM sentences.
 	NMEA []string `json:"nmea"`
+	// Signal describes the radio signal the message arrived on. It is
+	// absent for messages decoded from audio.
+	Signal *Signal `json:"signal,omitempty"`
 	// Message holds the decoded fields, named as in go-ais. It is absent
 	// when the message passed its checksum but could not be decoded, for
 	// example because it is shorter than its type requires.
 	Message ais.Packet `json:"message,omitempty"`
+}
+
+// Signal is the signal quality of one message. Values are rounded to the
+// precision they are good for.
+type Signal struct {
+	// Level is the power of the transmission in dBFS: decibels relative
+	// to the strongest signal the tuner can represent.
+	Level float64 `json:"level"`
+	// Noise is the power in the channel between transmissions, in dBFS.
+	Noise float64 `json:"noise"`
+	// SNR is the signal-to-noise ratio in dB: Level minus Noise.
+	SNR float64 `json:"snr"`
+	// FreqError is how far off the channel frequency the transmission
+	// appeared, in Hz. Most of it is usually the tuner's own error.
+	FreqError float64 `json:"freq_error"`
 }
 
 // Decoder decodes messages. It is safe for concurrent use.

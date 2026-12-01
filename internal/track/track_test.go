@@ -22,7 +22,7 @@ var (
 func feed(tb *track.Table, at time.Time, channel byte, payload string, fill int) {
 	data := aistest.Dearmor(payload, fill)
 	msgType, mmsi := decode.Header(data)
-	tb.Update(at, channel, msgType, mmsi, decoder.Decode(data))
+	tb.Update(at, channel, msgType, mmsi, decoder.Decode(data), nil)
 }
 
 // only returns the single vessel with the given MMSI.
@@ -71,7 +71,7 @@ func TestStaticDataMergesWithPosition(t *testing.T) {
 	if posBits == nil {
 		t.Fatal("could not encode the position report")
 	}
-	tb.Update(t0, 'A', 1, 369190000, codec.DecodePacket(posBits))
+	tb.Update(t0, 'A', 1, 369190000, codec.DecodePacket(posBits), nil)
 	feed(tb, t0.Add(time.Minute), 'A', "55P5TL01VIaAL@7WKO@mBplU@<PDhh000000001S;AJ::4A80?4i@E531@0000000000000", 2)
 
 	v := only(t, tb, 369190000)
@@ -142,7 +142,7 @@ func TestNavAid(t *testing.T) {
 	if bits == nil {
 		t.Fatal("could not encode the message")
 	}
-	tb.Update(t0, 'A', 21, 993692001, codec.DecodePacket(bits))
+	tb.Update(t0, 'A', 21, 993692001, codec.DecodePacket(bits), nil)
 	v := only(t, tb, 993692001)
 	if v.TypeName() != "Nav aid" || v.Name != "SF APPROACH LB SF" || v.NavAidType != 14 || !v.HasPosition {
 		t.Errorf("got %+v", v)
@@ -156,7 +156,7 @@ func TestUnavailableValuesAreIgnored(t *testing.T) {
 	codec := ais.CodecNew(false, false)
 	m := ais.PositionReport{Valid: true, NavigationalStatus: 15, Sog: 102.3, Cog: 360, TrueHeading: 511, Latitude: 91, Longitude: 181}
 	m.MessageID, m.UserID = 1, 366000001
-	tb.Update(t0, 'A', 1, 366000001, codec.DecodePacket(codec.EncodePacket(m)))
+	tb.Update(t0, 'A', 1, 366000001, codec.DecodePacket(codec.EncodePacket(m)), nil)
 	v := only(t, tb, 366000001)
 	if v.HasPosition || v.HasSOG || v.HasCOG || v.HasHeading || v.HasNavStatus {
 		t.Errorf("placeholder values were taken as real: %+v", v)
@@ -165,8 +165,8 @@ func TestUnavailableValuesAreIgnored(t *testing.T) {
 
 func TestUndecodedMessageStillCounts(t *testing.T) {
 	tb := track.NewTable()
-	tb.Update(t0, 'A', 8, 2573555, nil)   // a base station's binary broadcast
-	tb.Update(t0, 'A', 8, 366123456, nil) // a ship's
+	tb.Update(t0, 'A', 8, 2573555, nil, nil)   // a base station's binary broadcast
+	tb.Update(t0, 'A', 8, 366123456, nil, nil) // a ship's
 	if v := only(t, tb, 2573555); v.TypeName() != "Base station" || v.Messages != 1 {
 		t.Errorf("got %+v", v)
 	}

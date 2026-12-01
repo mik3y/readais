@@ -29,6 +29,16 @@ const (
 // Position is a point on the earth in decimal degrees.
 type Position struct{ Lat, Lon float64 }
 
+// Radio is the state of the receiver as a whole.
+type Radio struct {
+	// TunerError is the tuner's measured frequency error in Hz, which is
+	// being corrected for. TunerKnown is false until it has been measured.
+	TunerError float64
+	TunerKnown bool
+	// NoiseA and NoiseB are the noise levels on the two channels in dBFS.
+	NoiseA, NoiseB float64
+}
+
 // Options configures a UI.
 type Options struct {
 	Version string
@@ -39,6 +49,9 @@ type Options struct {
 	// Home is the receiver's position. When set, each vessel's range and
 	// bearing from it are shown.
 	Home *Position
+	// Radio reports on the receiver. Optional; without it nothing about
+	// signal quality is shown. It is called from the UI goroutine.
+	Radio func() Radio
 	// Clients reports how many socket clients are connected. Optional.
 	Clients func() int
 	// Now replaces time.Now. Optional.
@@ -218,7 +231,7 @@ func (u *UI) detailHeight() int {
 	if u.wide() {
 		return 8 // six lines and the border
 	}
-	return 13
+	return 14
 }
 
 func (u *UI) drawHeader(now time.Time) {
@@ -229,6 +242,14 @@ func (u *UI) drawHeader(now time.Time) {
 		fmt.Sprintf("[::b]%d[::-] %s", len(u.rows), plural(len(u.rows), "vessel")),
 		fmt.Sprintf("[::b]%s[::-] msgs · %d/min", commas(s.Messages), s.PerMinute),
 		fmt.Sprintf("A %s · B %s", commas(s.ChannelA), commas(s.ChannelB)),
+	}
+	if u.opts.Radio != nil {
+		radio := u.opts.Radio()
+		parts = append(parts, fmt.Sprintf("noise %.0f/%.0f dBFS", radio.NoiseA, radio.NoiseB))
+		if radio.TunerKnown {
+			// 1 ppm of the 162 MHz the tuner is set to is 162 Hz.
+			parts = append(parts, fmt.Sprintf("tuner %+.1f ppm", radio.TunerError/162))
+		}
 	}
 	if u.opts.Clients != nil {
 		if n := u.opts.Clients(); n > 0 {
@@ -265,8 +286,8 @@ var columns = []column{
 	{title: "MMSI", text: func(_ *UI, v *track.Vessel, _ time.Time) string { return fmt.Sprintf("%09d", v.MMSI) }},
 	{title: "Name", expansion: 2, maxWidth: 20, text: func(_ *UI, v *track.Vessel, _ time.Time) string { return v.Name }},
 	{title: "Type", text: func(_ *UI, v *track.Vessel, _ time.Time) string { return v.TypeName() }},
-	{title: "Status", drop: 5, text: func(_ *UI, v *track.Vessel, _ time.Time) string { return v.StatusName() }},
-	{title: "Position", drop: 3, text: func(_ *UI, v *track.Vessel, _ time.Time) string {
+	{title: "Status", drop: 6, text: func(_ *UI, v *track.Vessel, _ time.Time) string { return v.StatusName() }},
+	{title: "Position", drop: 4, text: func(_ *UI, v *track.Vessel, _ time.Time) string {
 		if !v.HasPosition {
 			return ""
 		}
@@ -278,21 +299,27 @@ var columns = []column{
 		}
 		return ""
 	}},
-	{title: "Speed", drop: 2, align: tview.AlignRight, text: func(_ *UI, v *track.Vessel, _ time.Time) string {
+	{title: "Speed", drop: 3, align: tview.AlignRight, text: func(_ *UI, v *track.Vessel, _ time.Time) string {
 		if !v.HasSOG {
 			return ""
 		}
 		return fmt.Sprintf("%.1f kn", v.SOG)
 	}},
-	{title: "Course", drop: 4, align: tview.AlignRight, text: func(_ *UI, v *track.Vessel, _ time.Time) string {
+	{title: "Course", drop: 5, align: tview.AlignRight, text: func(_ *UI, v *track.Vessel, _ time.Time) string {
 		// A course is noise when the vessel is not moving.
 		if !v.HasCOG || (v.HasSOG && v.SOG < 0.5) {
 			return ""
 		}
 		return fmt.Sprintf("%03.0f° %s", v.COG, track.CompassArrow(v.COG))
 	}},
-	{title: "Destination", drop: 6, expansion: 1, maxWidth: 20, text: func(_ *UI, v *track.Vessel, _ time.Time) string { return v.Destination }},
-	{title: "Msgs", drop: 7, align: tview.AlignRight, text: func(_ *UI, v *track.Vessel, _ time.Time) string { return commas(v.Messages) }},
+	{title: "Signal", drop: 2, align: tview.AlignRight, text: func(_ *UI, v *track.Vessel, _ time.Time) string {
+		if v.Signal == nil {
+			return ""
+		}
+		return fmt.Sprintf("%.0f dB", v.Signal.SNR)
+	}},
+	{title: "Destination", drop: 7, expansion: 1, maxWidth: 20, text: func(_ *UI, v *track.Vessel, _ time.Time) string { return v.Destination }},
+	{title: "Msgs", drop: 8, align: tview.AlignRight, text: func(_ *UI, v *track.Vessel, _ time.Time) string { return commas(v.Messages) }},
 	{title: "Seen", align: tview.AlignRight, text: func(_ *UI, v *track.Vessel, now time.Time) string { return age(now.Sub(v.LastSeen)) }},
 }
 
@@ -357,7 +384,7 @@ func (u *UI) visibleColumns(now time.Time) []column {
 	var cols []sized
 	total := 0
 	for _, c := range columns {
-		if c.title == "Range" && u.opts.Home == nil {
+		if c.title == "Range" && u.opts.Home == nil || c.title == "Signal" && u.opts.Radio == nil {
 			continue
 		}
 		w := tview.TaggedStringWidth(c.title)
@@ -459,6 +486,9 @@ func (u *UI) drawDetail(now time.Time) {
 			time.Month(v.ETA.Month).String()[:3], v.ETA.Day, v.ETA.Hour%24, v.ETA.Minute%60))
 	}
 	add(&right, "Destination", dest)
+	if sig := v.Signal; sig != nil {
+		add(&right, "Signal", fmt.Sprintf("%.0f dB over noise (%.0f dBFS), %+.0f Hz", sig.SNR, sig.Level, sig.FreqError))
+	}
 	add(&right, "Heard", fmt.Sprintf("%s msgs over %s, last %s ago (type %d, channel %c)",
 		commas(v.Messages), age(v.LastSeen.Sub(v.FirstSeen)), age(now.Sub(v.LastSeen)), v.LastType, v.Channel))
 

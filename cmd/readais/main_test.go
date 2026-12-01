@@ -123,6 +123,10 @@ func TestStdinToJSON(t *testing.T) {
 		MMSI    uint32
 		NMEA    []string
 		Message map[string]any
+		Signal  *struct {
+			Level, Noise, SNR float64
+			FreqError         float64 `json:"freq_error"`
+		}
 	}
 	var got []record
 	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
@@ -138,6 +142,11 @@ func TestStdinToJSON(t *testing.T) {
 	if r := got[0]; r.Channel != "A" || r.Type != 1 || r.MMSI != 477553000 ||
 		len(r.NMEA) != 1 || r.NMEA[0] != positionOnA || r.Message["NavigationalStatus"] != 5.0 || r.Time.IsZero() {
 		t.Errorf("position report came out as %+v", r)
+	}
+	// Messages decoded from IQ say how well they were received.
+	if s := got[1].Signal; s == nil || s.SNR < 20 || s.SNR > 45 || s.Level > -5 || s.Level < -20 ||
+		math.Abs(s.SNR-(s.Level-s.Noise)) > 0.11 || math.Abs(s.FreqError) > 100 {
+		t.Errorf("signal came out as %+v", got[1].Signal)
 	}
 	if r := got[1]; r.Channel != "B" || r.Type != 5 || r.MMSI != 369190000 ||
 		len(r.NMEA) != 2 || r.Message["Name"] != "MT.MITCHELL" {
@@ -420,7 +429,7 @@ func TestTUI(t *testing.T) {
 
 	// Both messages are decoded within moments; the display then redraws
 	// twice a second.
-	wants := []string{"2 vessels", "477553000", "Moored", "47.5828°N 122.3458°W", "nm SW",
+	wants := []string{"noise -5", "dBFS", " dB ", "2 vessels", "477553000", "Moored", "47.5828°N 122.3458°W", "nm SW",
 		"369190000", "MT.MITCHELL", "SEATTLE", "End of input"}
 	var text string
 	widened := false

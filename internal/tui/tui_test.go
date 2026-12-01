@@ -9,6 +9,7 @@ import (
 	ais "github.com/BertoldVdb/go-ais"
 	"github.com/gdamore/tcell/v2"
 
+	"github.com/mik3y/readais/internal/decode"
 	"github.com/mik3y/readais/internal/track"
 )
 
@@ -25,9 +26,9 @@ type harness struct {
 	cancel context.CancelFunc
 }
 
-func start(t *testing.T, home *Position) *harness { return startSized(t, home, 130) }
+func start(t *testing.T, home *Position) *harness { return startSized(t, home, 140, nil) }
 
-func startSized(t *testing.T, home *Position, width int) *harness {
+func startSized(t *testing.T, home *Position, width int, radio func() Radio) *harness {
 	t.Helper()
 	h := &harness{t: t, table: track.NewTable(), now: t0, done: make(chan error, 1)}
 	h.screen = tcell.NewSimulationScreen("UTF-8")
@@ -39,6 +40,7 @@ func startSized(t *testing.T, home *Position, width int) *harness {
 		Version: "test", Source: "a test", MaxAge: 10 * time.Minute, Home: home,
 		Screen: h.screen, Now: func() time.Time { return h.now },
 		Clients: func() int { return 2 },
+		Radio:   radio,
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel
@@ -115,20 +117,20 @@ func expect(t *testing.T, text string, wants ...string) {
 func populate(h *harness) {
 	pos := ais.PositionReport{Valid: true, Sog: 12.3, Cog: 204.5, TrueHeading: 203, Latitude: 37.9, Longitude: -122.5}
 	pos.MessageID, pos.UserID = 1, 366000001
-	h.table.Update(h.now, 'A', 1, 366000001, pos)
+	h.table.Update(h.now, 'A', 1, 366000001, pos, nil)
 	static := ais.ShipStaticData{Valid: true, Name: "EVER FORWARD", CallSign: "WXYZ", Type: 71, ImoNumber: 9850551,
 		Destination: "OAKLAND", Dimension: ais.FieldDimension{A: 200, B: 134, C: 20, D: 28}, MaximumStaticDraught: 12.5,
 		Eta: ais.FieldETA{Month: 12, Day: 2, Hour: 6, Minute: 30}}
 	static.MessageID, static.UserID = 5, 366000001
-	h.table.Update(h.now, 'B', 5, 366000001, static)
+	h.table.Update(h.now, 'B', 5, 366000001, static, nil)
 
 	tanker := ais.ShipStaticData{Valid: true, Name: "ALASKAN [EXPLORER]", Type: 80}
 	tanker.MessageID, tanker.UserID = 5, 367000002
-	h.table.Update(h.now.Add(-8*time.Minute), 'A', 5, 367000002, tanker)
+	h.table.Update(h.now.Add(-8*time.Minute), 'A', 5, 367000002, tanker, nil)
 
 	buoy := ais.AidsToNavigationReport{Valid: true, Name: "SF BUOY", Type: 14, Latitude: 37.75, Longitude: -122.69}
 	buoy.MessageID, buoy.UserID = 21, 993692001
-	h.table.Update(h.now.Add(-90*time.Second), 'A', 21, 993692001, buoy)
+	h.table.Update(h.now.Add(-90*time.Second), 'A', 21, 993692001, buoy, nil)
 }
 
 func TestEmptyScreen(t *testing.T) {
@@ -200,8 +202,32 @@ func TestDetailPane(t *testing.T) {
 	}
 }
 
+func TestSignalQuality(t *testing.T) {
+	h := startSized(t, nil, 150, func() Radio {
+		return Radio{TunerError: 6075, TunerKnown: true, NoiseA: -50.6, NoiseB: -49.2}
+	})
+	screen := h.do(func() {
+		pos := ais.PositionReport{Valid: true, Latitude: 37.9, Longitude: -122.5}
+		pos.MessageID, pos.UserID = 1, 366000001
+		h.table.Update(h.now, 'A', 1, 366000001, pos, &decode.Signal{Level: -32.4, Noise: -50.6, SNR: 18.2, FreqError: 6240})
+	})
+	expect(t, screen, "noise -51/-49 dBFS", "tuner +37.5 ppm")
+	expect(t, line(t, screen, "366000001"), "18 dB")
+	screen = h.press(tcell.KeyEnter, 0)
+	expect(t, screen, "18 dB over noise (-32 dBFS), +6240 Hz")
+
+	// Decoding from audio, there is nothing to say about the signal.
+	plain := start(t, nil)
+	screen = plain.do(func() { populate(plain) })
+	for _, absent := range []string{"Signal", "noise", "tuner"} {
+		if strings.Contains(screen, absent) {
+			t.Errorf("%q shown without a radio:\n%s", absent, screen)
+		}
+	}
+}
+
 func TestNarrowTerminal(t *testing.T) {
-	h := startSized(t, &Position{Lat: 37.8, Lon: -122.4}, 72)
+	h := startSized(t, &Position{Lat: 37.8, Lon: -122.4}, 72, nil)
 	screen := h.do(func() { populate(h) })
 	t.Log("\n" + screen)
 	// The essentials stay; the least important columns make room.
