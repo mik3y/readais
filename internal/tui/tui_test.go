@@ -343,6 +343,25 @@ func TestBordersAndShading(t *testing.T) {
 	}
 }
 
+func TestLongSourceName(t *testing.T) {
+	// A temporary file's path, as on macOS. It must not crowd out what
+	// follows it in the header.
+	h := &harness{t: t, table: track.NewTable(), now: t0, done: make(chan error, 1)}
+	h.screen = tcell.NewSimulationScreen("UTF-8")
+	h.screen.Init()
+	h.ui = New(h.table, Options{
+		Version: "test", MaxAge: time.Minute, Screen: h.screen, Now: func() time.Time { return h.now },
+		Source: "/var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T/TestTUI1889610401/001/capture.iq",
+		Radio:  func() Radio { return Radio{NoiseA: -51, NoiseB: -51, TunerError: 162, TunerKnown: true} },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { h.done <- h.ui.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-h.done })
+	h.do(nil)
+	h.screen.SetSize(140, 24)
+	expect(t, h.do(nil), "…", "/001/capture.iq │", "noise -51/-51 dBFS", "tuner +1.0 ppm")
+}
+
 func TestNarrowTerminal(t *testing.T) {
 	h := startSized(t, &Position{Lat: 37.8, Lon: -122.4}, 72, nil)
 	screen := h.do(func() { populate(h) })
@@ -408,6 +427,13 @@ func TestFormatting(t *testing.T) {
 		if got := age(d); got != want {
 			t.Errorf("age(%v) = %q, want %q", d, got, want)
 		}
+	}
+	if got := shorten("RTL-SDR device 0", 28); got != "RTL-SDR device 0" {
+		t.Errorf("a short name was changed to %q", got)
+	}
+	long := "/var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T/recordings/capture.iq"
+	if got := shorten(long, 28); len([]rune(got)) != 28 || !strings.HasPrefix(got, "…") || !strings.HasSuffix(got, "/T/recordings/capture.iq") {
+		t.Errorf("shorten(%q) = %q", long, got)
 	}
 	for n, want := range map[int]string{0: "0", 999: "999", 1000: "1,000", 1234567: "1,234,567"} {
 		if got := commas(n); got != want {

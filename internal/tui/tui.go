@@ -347,7 +347,7 @@ func (u *UI) drawHeader(now time.Time) {
 	s := u.table.Stats(now)
 	parts := []string{
 		"[green::b]readais[-::-] " + tview.Escape(u.opts.Version),
-		tview.Escape(u.opts.Source),
+		tview.Escape(shorten(u.opts.Source, maxSourceWidth)),
 		fmt.Sprintf("[::b]%d[::-] %s", len(u.rows), plural(len(u.rows), "vessel")),
 		fmt.Sprintf("[::b]%s[::-] msgs · %d/min", commas(s.Messages), s.PerMinute),
 		fmt.Sprintf("A %s · B %s", commas(s.ChannelA), commas(s.ChannelB)),
@@ -825,6 +825,21 @@ func (u *UI) sortRows() {
 		}
 		return byName(a, b)
 	})
+}
+
+// maxSourceWidth is the most room the source's name gets in the header. A
+// file's full path can be long enough to push everything after it, such
+// as the state of the radio, off the screen.
+const maxSourceWidth = 36
+
+// shorten cuts text down to width characters by dropping its start, which
+// for a path is the part that says least.
+func shorten(text string, width int) string {
+	r := []rune(text)
+	if len(r) <= width {
+		return text
+	}
+	return "…" + string(r[len(r)-width+1:])
 }
 
 // age formats how long ago something happened, compactly.
