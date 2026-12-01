@@ -40,16 +40,51 @@ To build without `librtlsdr`, for example to decode recordings or to use a tuner
 
 ## Usage
 
-With an RTL-SDR plugged in, this prints one AIVDM sentence per line:
+With an RTL-SDR plugged in, run it with no arguments:
 
 ```
-$ readais
+readais
+```
+
+The tuner is set midway between the two AIS channels (161.975 and 162.025 MHz) and both are decoded at once.
+
+### The vessel table
+
+In a terminal, `readais` shows a live table of the vessels it can hear:
+
+```
+readais 0.1 │ RTL-SDR device 0 │ 3 vessels │ 1,204 msgs · 38/min │ A 611 · B 593
+MMSI      Name          Type    Status    Position                  Range   Speed Course Destination Msgs  Seen
+366000001 EVER FORWARD  Cargo   Under way 37.9000°N 122.5000°W  7.7 nm NW 12.3 kn 204° ↙ OAKLAND      212    0s
+993692001 SF BUOY       Nav aid           37.7500°N 122.6900°W 14.1 nm W                               31 1m30s
+367000002 ALASKAN       Tanker  Moored                                                                  4 8m00s
+↑↓ select · ⏎ details · s sort (range) · q quit
+```
+
+A vessel's row builds up over time, because AIS spreads what it knows over several messages: position and speed arrive every few seconds, the name, type and destination only every six minutes. A row is bold for a moment each time its vessel is heard, and grey once it has been silent for seven minutes.
+
+| Key | Action |
+|---|---|
+| `↑` `↓` `PgUp` `PgDn` | Move the selection. It stays on the same vessel as rows reorder. |
+| `Enter` or `d` | Show or hide everything known about the selected vessel. |
+| `s` | Change the sort order: name, last heard, messages, range. |
+| `Ctrl-L` | Redraw the screen. |
+| `q` or `Ctrl-C` | Quit. |
+
+Give your own position with `-location LAT,LON` (decimal degrees, for example `-location 37.81,-122.36`) to get the Range column, with the distance and compass direction to each vessel, and to sort by it. Vessels are dropped after ten minutes of silence; change that with `-max-age`. On a narrow terminal the less important columns are hidden.
+
+### Plain output
+
+When standard output is not a terminal, for example when piped to another program, `readais` prints one AIVDM sentence per line instead. Ask for that in a terminal with `-format nmea`:
+
+```
+$ readais -format nmea
 readais: receiving from RTL-SDR device 0
 !AIVDM,1,1,,A,15MwlV0P00GRUEdCD@0p4OvT0<11,0*71
 !AIVDM,1,1,,B,34`ecn1000GRol0CCkk<DofR0000,0*2E
 ```
 
-The tuner is set midway between the two AIS channels (161.975 and 162.025 MHz) and both are decoded at once. Status goes to standard error, so standard output can be piped elsewhere.
+Status goes to standard error, so standard output can be piped elsewhere.
 
 Common options:
 
@@ -58,11 +93,12 @@ Common options:
 | `-gain 40.2` | Tuner gain in dB. The default is `auto`. |
 | `-ppm 3` | Correct for the tuner's crystal error, in parts per million. |
 | `-device 1` | Use the second RTL-SDR. |
-| `-format json` | Print decoded messages instead of sentences. |
+| `-format nmea` | Print AIVDM sentences instead of showing the table. |
+| `-format json` | Print decoded messages, one JSON object per line. |
 | `-listen :10110` | Also serve sentences to any client connecting to TCP port 10110. |
 | `-listen /run/readais.sock` | The same, on a Unix socket. |
 | `-listen-json :10111` | Serve decoded JSON messages. |
-| `-daemon` | Print nothing to standard output; serve sockets only. |
+| `-daemon` | No table and nothing on standard output; serve sockets only. |
 
 `-listen` and `-listen-json` can each be given several times. `readais -help` lists everything.
 
@@ -97,8 +133,9 @@ Each line is one message:
 
 ```
 make recordings
+readais -audio-file testdata/recordings/long-beach.x.wav -location 33.74,-118.2
 readais -audio-file testdata/recordings/long-beach.x.wav -format json
-readais -audio-file testdata/recordings/helsinki.ab.s16le-48k.raw -audio-layout ab
+readais -audio-file testdata/recordings/helsinki.ab.s16le-48k.raw -audio-layout ab -format nmea
 ```
 
 `-sample-rate` must be a multiple of 48000 that the tuner supports; the default is 1536000.
@@ -136,6 +173,8 @@ Each stage is a small package under `internal/`, with tests that are meant to be
 | `nmea` | Writes a frame as AIVDM sentences. |
 | `decode` | Decodes a frame's fields, using go-ais. |
 | `output` | Serves lines to socket clients. |
+| `track` | Merges messages into a picture of each vessel. |
+| `tui` | Draws the vessel table. |
 
 The demodulator follows the simple approach of `rtl_ais`: an FM discriminator followed by a bit slicer. Instead of recovering the transmitter's clock, it decodes all five possible sampling phases at once and lets the CRC pick the winner.
 
