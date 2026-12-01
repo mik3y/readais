@@ -19,6 +19,26 @@ I started this project with a few design goals.
 
 The program listens to a configurable input device, and streams AIVDM / AIVDO messages through `stdout` (foreground mode only) and over the socket.
 
+## Running tests
+
+Tasks are defined in the `Makefile`.
+
+```
+make test
+```
+
+This runs the unit tests and the end-to-end tests, which decode synthetic signals generated at test time. It needs no hardware and no network access.
+
+```
+make test-recordings
+```
+
+This downloads about 150 MB of real off-air recordings from [tpainter/pyAIS](https://github.com/tpainter/pyAIS) into `testdata/recordings/`, then decodes them and compares the message counts against baselines in `internal/demod/recordings_test.go`. The recordings are not part of this repository and the directory is ignored by git. Later runs reuse the downloaded files.
+
+`make recordings` downloads the files without running anything. `make clean-recordings` deletes them.
+
+Without `make`, the equivalent commands are `go test ./...` and `go test ./internal/demod -run TestRecordings -v`. The recording tests skip themselves when the files are absent.
+
 ## Open questions
 
 * Message output mode: Should we emit ASCII sentences, json/jsonl, protobufs, or some/any combination of these? I have a memory that some more modern ADS-B programs use protobufs; what are the benfits?

@@ -1,0 +1,139 @@
+package demod_test
+
+import (
+	"bytes"
+	"fmt"
+	"math/rand"
+	"testing"
+
+	"github.com/mik3y/readais/internal/aistest"
+	"github.com/mik3y/readais/internal/demod"
+)
+
+var (
+	// A type 1 position report (168 bits) and a type 5 static report (424
+	// bits), both real messages.
+	msg1 = aistest.Dearmor("177KQJ5000G?tO`K>RA1wUbN0TKH", 0)
+	msg5 = aistest.Dearmor("55P5TL01VIaAL@7WKO@mBplU@<PDhh000000001S;AJ::4A80?4i@E531@0000000000000", 2)
+)
+
+type frame struct {
+	channel byte
+	data    []byte
+}
+
+// receive runs IQ through a Receiver in awkwardly sized chunks, to exercise
+// the streaming state of every stage.
+func receive(t *testing.T, rate int, iq []byte) []frame {
+	t.Helper()
+	r, err := demod.NewReceiver(rate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []frame
+	r.OnFrame = func(ch byte, data []byte) { got = append(got, frame{ch, bytes.Clone(data)}) }
+	for len(iq) > 0 {
+		n := min(2*4099, len(iq))
+		r.ProcessU8(iq[:n])
+		iq = iq[n:]
+	}
+	return got
+}
+
+func expect(t *testing.T, got []frame, want ...frame) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("got %d frames, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].channel != want[i].channel || !bytes.Equal(got[i].data, want[i].data) {
+			t.Errorf("frame %d: got %c %x, want %c %x", i, got[i].channel, got[i].data, want[i].channel, want[i].data)
+		}
+	}
+}
+
+func TestBothChannels(t *testing.T) {
+	for _, rate := range []int{288_000, 1_536_000} {
+		t.Run(fmt.Sprint(rate), func(t *testing.T) {
+			sig := aistest.NewSignal(rate, rate/5)
+			// Two transmissions at the same instant, one per channel: each
+			// must be decoded without interference from the other.
+			sig.Add(aistest.Burst{Data: msg1, Start: rate / 100, Offset: -25000, Amplitude: 0.3})
+			sig.Add(aistest.Burst{Data: msg5, Start: rate / 100, Offset: +25000, Amplitude: 0.3})
+			sig.Add(aistest.Burst{Data: msg1, Start: rate / 10, Offset: +25000, Amplitude: 0.3})
+			sig.AddNoise(0.01, rand.New(rand.NewSource(1)))
+			got := receive(t, rate, sig.U8())
+			expect(t, got, frame{'A', msg1}, frame{'B', msg5}, frame{'B', msg1})
+		})
+	}
+}
+
+func TestFrequencyError(t *testing.T) {
+	// A cheap tuner can easily be several ppm off; 1 ppm is 162 Hz here.
+	const rate = 288_000
+	for _, errHz := range []float64{-1000, -300, 300, 1000} {
+		t.Run(fmt.Sprint(errHz), func(t *testing.T) {
+			sig := aistest.NewSignal(rate, rate/10)
+			sig.Add(aistest.Burst{Data: msg1, Start: rate / 100, Offset: -25000 + errHz, Amplitude: 0.3})
+			sig.AddNoise(0.01, rand.New(rand.NewSource(2)))
+			expect(t, receive(t, rate, sig.U8()), frame{'A', msg1})
+		})
+	}
+}
+
+func TestWeakSignal(t *testing.T) {
+	// 50 bursts at roughly 13 dB signal-to-noise in the channel bandwidth.
+	// This is a regression guard for sensitivity rather than a hard spec.
+	const rate = 288_000
+	const n = 50
+	slot := rate * 4 / 75 // two slots per burst
+	sig := aistest.NewSignal(rate, slot*(n+1))
+	for i := 0; i < n; i++ {
+		sig.Add(aistest.Burst{Data: msg1, Start: slot/4 + i*slot, Offset: 25000, Amplitude: 0.05})
+	}
+	sig.AddNoise(0.03, rand.New(rand.NewSource(3)))
+	got := receive(t, rate, sig.U8())
+	for _, f := range got {
+		if f.channel != 'B' || !bytes.Equal(f.data, msg1) {
+			t.Fatalf("decoded a frame that was never sent: %c %x", f.channel, f.data)
+		}
+	}
+	t.Logf("decoded %d of %d weak bursts", len(got), n)
+	if len(got) < n*8/10 {
+		t.Errorf("decoded only %d of %d", len(got), n)
+	}
+}
+
+func TestCorruptedBurstDropped(t *testing.T) {
+	const rate = 288_000
+	sig := aistest.NewSignal(rate, rate/10)
+	sig.Add(aistest.Burst{Data: msg1, Start: rate / 100, Offset: 25000, Amplitude: 0.3, FlipBit: 100})
+	expect(t, receive(t, rate, sig.U8()))
+}
+
+func TestNoiseOnly(t *testing.T) {
+	const rate = 288_000
+	sig := aistest.NewSignal(rate, rate*5)
+	sig.AddNoise(0.1, rand.New(rand.NewSource(4)))
+	expect(t, receive(t, rate, sig.U8()))
+}
+
+func TestSampleRateValidation(t *testing.T) {
+	for _, rate := range []int{0, 48_000, 250_000, 1_600_000} {
+		if _, err := demod.NewReceiver(rate); err == nil {
+			t.Errorf("rate %d accepted", rate)
+		}
+	}
+}
+
+func BenchmarkReceiver(b *testing.B) {
+	const rate = demod.DefaultSampleRate
+	sig := aistest.NewSignal(rate, rate)
+	sig.AddNoise(0.1, rand.New(rand.NewSource(5)))
+	iq := sig.U8()
+	r, _ := demod.NewReceiver(rate)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		r.ProcessU8(iq) // one second of signal per iteration
+	}
+}
