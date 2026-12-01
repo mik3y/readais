@@ -430,7 +430,8 @@ func TestTUI(t *testing.T) {
 	// Both messages are decoded within moments; the display then redraws
 	// twice a second.
 	wants := []string{"noise -5", "dBFS", " dB ", "2 vessels", "477553000", "Moored", "47.5828°N 122.3458°W", "nm SW",
-		"369190000", "MT.MITCHELL", "SEATTLE", "End of input"}
+		"369190000", "MT.MITCHELL", "SEATTLE", "End of input",
+		" Log ", "receiving from", staticOnB2, "end of input: 2 messages received"}
 	var text string
 	widened := false
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {

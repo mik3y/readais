@@ -69,19 +69,26 @@ type UI struct {
 	header *tview.TextView
 	grid   *tview.Table
 	detail *tview.TextView
-	footer *tview.TextView
-	layout *tview.Flex
+	logs   *tview.TextView
+	// waiting stands in for the table until there is something to show.
+	waiting *tview.TextView
+	footer  *tview.TextView
+	bottom  *tview.Flex // holds the detail and log panes
+	layout  *tview.Flex
 
 	// The fields below belong to the UI goroutine.
 	rows       []track.Vessel // what the grid is showing, in order
 	selected   uint32         // MMSI of the highlighted row; 0 before any
 	sortBy     sortMode
 	showDetail bool
+	showLog    bool
+	borders    bool
 	rebuilding bool
 	width      int // of the terminal, as of the last draw
 
 	mu     sync.Mutex
 	status string
+	logged []string // the most recent log lines, oldest first
 }
 
 // New returns a display of the vessels in table.
@@ -89,7 +96,7 @@ func New(table *track.Table, opts Options) *UI {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	u := &UI{opts: opts, table: table}
+	u := &UI{opts: opts, table: table, showLog: true, borders: true}
 	if opts.Home != nil {
 		u.sortBy = sortRange
 	}
@@ -102,13 +109,26 @@ func New(table *track.Table, opts Options) *UI {
 	if opts.Screen != nil {
 		u.app.SetScreen(opts.Screen)
 	}
-	u.header = tview.NewTextView().SetDynamicColors(true)
-	u.footer = tview.NewTextView().SetDynamicColors(true)
+	// The header and footer are shaded bars, to set the program's own
+	// furniture apart from the live data between them.
+	bar := func() *tview.TextView {
+		v := tview.NewTextView().SetDynamicColors(true).SetWrap(false)
+		v.SetTextStyle(tcell.StyleDefault.Background(barColor).Foreground(tcell.ColorWhite))
+		v.SetBackgroundColor(barColor)
+		return v
+	}
+	u.header, u.footer = bar(), bar()
 	u.detail = tview.NewTextView().SetDynamicColors(true).SetWrap(false)
 	u.detail.SetBorder(true).SetBorderColor(tcell.ColorGray).SetBorderPadding(0, 0, 1, 1)
+	u.logs = tview.NewTextView().SetDynamicColors(true).SetWrap(false)
+	u.logs.SetBorder(true).SetBorderColor(tcell.ColorGray).SetBorderPadding(0, 0, 1, 1).SetTitle(" Log ")
+	u.bottom = tview.NewFlex()
+	u.waiting = tview.NewTextView().SetTextAlign(tview.AlignCenter).SetTextColor(tcell.ColorGray).
+		SetText("\n\nListening on 161.975 and 162.025 MHz.\nNothing heard yet.")
 
 	u.grid = tview.NewTable().SetFixed(1, 0).SetSelectable(true, false).SetSeparator(' ')
-	u.grid.SetSelectedStyle(tcell.StyleDefault.Reverse(true))
+	u.grid.SetBordersColor(tcell.ColorGray)
+	u.grid.SetSelectedStyle(tcell.StyleDefault.Background(selectColor).Foreground(tcell.ColorWhite).Bold(true))
 	u.grid.SetSelectionChangedFunc(func(row, _ int) {
 		if !u.rebuilding && row >= 1 && row <= len(u.rows) {
 			u.selected = u.rows[row-1].MMSI
@@ -129,19 +149,80 @@ func New(table *track.Table, opts Options) *UI {
 		}
 		return false
 	})
+	u.app.SetAfterDrawFunc(u.tidyTable)
 	return u
 }
 
-// arrange lays out the screen, with or without the detail pane.
+// arrange lays out the screen: header, table, then whichever of the detail
+// and log panes are switched on, then the footer.
 func (u *UI) arrange() {
+	u.grid.SetBorders(u.borders)
 	u.layout.Clear()
 	u.layout.AddItem(u.header, 1, 0, false)
-	u.layout.AddItem(u.grid, 0, 1, true)
-	if u.showDetail {
-		u.layout.AddItem(u.detail, u.detailHeight(), 0, false)
+	if len(u.rows) == 0 {
+		u.layout.AddItem(u.waiting, 0, 1, false)
+	} else {
+		u.layout.AddItem(u.grid, 0, 1, true)
+	}
+	if u.showDetail || u.showLog {
+		u.bottom.Clear()
+		height := 0
+		if u.sideBySide() {
+			// One row, the detail pane taking three fifths of it.
+			u.bottom.SetDirection(tview.FlexColumn)
+			u.bottom.AddItem(u.detail, 0, 3, false)
+			u.bottom.AddItem(u.logs, 0, 2, false)
+			height = paneHeight
+		} else if u.showDetail {
+			// No room for both: the detail pane, being asked for with
+			// a key press, takes the place of the log while it is open.
+			u.bottom.AddItem(u.detail, 0, 1, false)
+			height = u.detailHeight()
+		} else {
+			u.bottom.AddItem(u.logs, 0, 1, false)
+			height = paneHeight
+		}
+		u.layout.AddItem(u.bottom, height, 0, false)
 	}
 	u.layout.AddItem(u.footer, 1, 0, false)
 }
+
+const (
+	// paneHeight is the height of a pane under the table, borders
+	// included: room for the six lines of the detail pane's two columns.
+	paneHeight = 8
+	// twoColumnWidth is the narrowest the detail pane can be and still
+	// set its fields out in two columns.
+	twoColumnWidth = 88
+)
+
+// sideBySide reports whether the detail and log panes are both on and the
+// terminal is wide enough to put them in one row.
+func (u *UI) sideBySide() bool {
+	return u.showDetail && u.showLog && u.width*3/5 >= twoColumnWidth
+}
+
+// twoColumns reports whether the detail pane has room for two columns.
+func (u *UI) twoColumns() bool {
+	return u.sideBySide() || u.width >= twoColumnWidth
+}
+
+func (u *UI) detailHeight() int {
+	if u.twoColumns() {
+		return paneHeight
+	}
+	return 14 // every field on a line of its own
+}
+
+// Colours from the 256-colour palette, which terminals with fewer colours
+// approximate.
+var (
+	// barColor shades the header and footer: a dark grey.
+	barColor = tcell.Color237
+	// selectColor is the background of the selected row: a deep blue,
+	// distinct from the bars and easy to read white text on.
+	selectColor = tcell.Color24
+)
 
 func (u *UI) key(ev *tcell.EventKey) *tcell.EventKey {
 	switch {
@@ -156,6 +237,10 @@ func (u *UI) key(ev *tcell.EventKey) *tcell.EventKey {
 		u.showDetail = false
 	case ev.Key() == tcell.KeyEnter || ev.Rune() == 'd':
 		u.showDetail = !u.showDetail
+	case ev.Rune() == 'l':
+		u.showLog = !u.showLog
+	case ev.Rune() == 'b':
+		u.borders = !u.borders
 	case ev.Rune() == 's':
 		u.sortBy = u.sortBy.next(u.opts.Home != nil)
 	case ev.Key() == tcell.KeyCtrlL:
@@ -176,6 +261,23 @@ func (u *UI) SetStatus(msg string) {
 	u.status = msg
 	u.mu.Unlock()
 }
+
+// Log adds lines to the log pane: what the program would have printed had
+// it not taken over the terminal. It may be called from any goroutine.
+func (u *UI) Log(lines ...string) {
+	stamp := u.opts.Now().Format("15:04:05")
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, line := range lines {
+		u.logged = append(u.logged, "[gray]"+stamp+"[-] "+tview.Escape(line))
+	}
+	if extra := len(u.logged) - logLines; extra > 0 {
+		u.logged = u.logged[:copy(u.logged, u.logged[extra:])]
+	}
+}
+
+// logLines is how many log lines are kept.
+const logLines = 200
 
 // Stop ends Run. It may be called from any goroutine, before or after Run
 // starts.
@@ -220,18 +322,22 @@ func (u *UI) refresh() {
 	u.drawHeader(now)
 	u.drawGrid(now)
 	u.drawDetail(now)
+	u.drawLog()
 	u.drawFooter()
 	u.arrange()
 }
 
-// wide reports whether there is room for the detail pane's two columns.
-func (u *UI) wide() bool { return u.width >= 110 }
-
-func (u *UI) detailHeight() int {
-	if u.wide() {
-		return 8 // six lines and the border
+// drawLog shows the newest lines that fit in the log pane.
+func (u *UI) drawLog() {
+	if !u.showLog || u.showDetail && !u.sideBySide() {
+		return
 	}
-	return 14
+	room := paneHeight - 2
+	u.mu.Lock()
+	lines := u.logged[max(0, len(u.logged)-room):]
+	text := strings.Join(lines, "\n")
+	u.mu.Unlock()
+	u.logs.SetText(text)
 }
 
 func (u *UI) drawHeader(now time.Time) {
@@ -256,16 +362,20 @@ func (u *UI) drawHeader(now time.Time) {
 			parts = append(parts, fmt.Sprintf("%d %s", n, plural(n, "client")))
 		}
 	}
-	u.header.SetText(strings.Join(parts, " [gray]│[-] "))
+	u.header.SetText(" " + strings.Join(parts, " [silver]│[-] "))
 }
 
 func (u *UI) drawFooter() {
 	u.mu.Lock()
 	status := u.status
 	u.mu.Unlock()
-	text := "[gray]↑↓ select · ⏎ details · s sort ([-]" + u.sortBy.String() + "[gray]) · q quit[-]"
+	key := func(k, what string) string { return "[::b]" + k + "[::-][silver] " + what + "[-]" }
+	text := " " + strings.Join([]string{
+		key("↑↓", "select"), key("⏎", "details"), key("l", "log"), key("b", "borders"),
+		key("s", "sort: "+u.sortBy.String()), key("q", "quit"),
+	}, "[silver] · [-]")
 	if status != "" {
-		text += " [gray]│[-] " + tview.Escape(status)
+		text += " [silver]│[-] " + tview.Escape(status)
 	}
 	u.footer.SetText(text)
 }
@@ -329,13 +439,13 @@ func (u *UI) drawGrid(now time.Time) {
 
 	col := 0
 	for _, c := range u.visibleColumns(now) {
-		u.grid.SetCell(0, col, tview.NewTableCell(c.title).
+		u.grid.SetCell(0, col, tview.NewTableCell(u.pad(c.title)).
 			SetTextColor(tcell.ColorYellow).SetAttributes(tcell.AttrBold).
 			SetAlign(c.align).SetExpansion(c.expansion).SetSelectable(false))
 		for i := range u.rows {
 			v := &u.rows[i]
-			cell := tview.NewTableCell(tview.Escape(c.text(u, v, now))).
-				SetAlign(c.align).SetExpansion(c.expansion).SetMaxWidth(c.maxWidth)
+			cell := tview.NewTableCell(u.pad(tview.Escape(c.text(u, v, now)))).
+				SetAlign(c.align).SetExpansion(c.expansion).SetMaxWidth(u.padded(c.maxWidth))
 			silent := now.Sub(v.LastSeen)
 			switch {
 			case silent < flashFor:
@@ -358,9 +468,6 @@ func (u *UI) drawGrid(now time.Time) {
 	}
 
 	if len(u.rows) == 0 {
-		u.grid.SetCell(1, 0, tview.NewTableCell("").SetSelectable(false))
-		u.grid.SetCell(1, 1, tview.NewTableCell("Listening on 161.975 and 162.025 MHz. Nothing heard yet.").
-			SetTextColor(tcell.ColorGray).SetSelectable(false))
 		return
 	}
 	// Keep the highlight on the same vessel as rows move around it.
@@ -389,15 +496,28 @@ func (u *UI) visibleColumns(now time.Time) []column {
 		}
 		w := tview.TaggedStringWidth(c.title)
 		for i := range u.rows {
-			w = max(w, tview.TaggedStringWidth(c.text(u, &u.rows[i], now)))
+			// Escaped, as it will be drawn: otherwise a name with
+			// square brackets in it would be measured as a colour tag.
+			w = max(w, tview.TaggedStringWidth(tview.Escape(c.text(u, &u.rows[i], now))))
 		}
 		if c.maxWidth > 0 {
 			w = min(w, c.maxWidth)
 		}
+		// Each column also costs one character for the separator or
+		// border line to its right, and with borders a space of padding
+		// either side of the text.
+		w = u.padded(w) + 1
 		cols = append(cols, sized{c, w})
-		total += w + 1 // and the separator
+		total += w
 	}
-	for total-1 > u.width {
+	// Without borders the last separator is not drawn; with them there is
+	// one more line, down the left edge.
+	if u.borders {
+		total++
+	} else {
+		total--
+	}
+	for total > u.width {
 		worst := -1
 		for i, c := range cols {
 			if c.drop > 0 && (worst < 0 || c.drop > cols[worst].drop) {
@@ -407,7 +527,7 @@ func (u *UI) visibleColumns(now time.Time) []column {
 		if worst < 0 {
 			break
 		}
-		total -= cols[worst].width + 1
+		total -= cols[worst].width
 		cols = append(cols[:worst], cols[worst+1:]...)
 	}
 	out := make([]column, len(cols))
@@ -415,6 +535,92 @@ func (u *UI) visibleColumns(now time.Time) []column {
 		out[i] = c.column
 	}
 	return out
+}
+
+// pad gives cell text room to breathe inside the border lines.
+func (u *UI) pad(text string) string {
+	if u.borders {
+		return " " + text + " "
+	}
+	return text
+}
+
+// padded is the width of a cell holding text of the given width, where 0
+// means no limit.
+func (u *UI) padded(width int) int {
+	if u.borders && width > 0 {
+		return width + 2
+	}
+	return width
+}
+
+// Box-drawing characters as tview draws them, and the heavy forms used
+// around the header.
+const (
+	lightLines = "─│┌┬┐├┼┤└┴┘"
+	heavyLines = "━┃┏┳┓┡╇┩┗┻┛"
+)
+
+// tidyTable finishes the table's lines once tview has drawn it, working on
+// the screen itself because tview offers no control over either point:
+//
+//   - The lines around the header row become heavy, to set it apart from
+//     the rows beneath. tview draws every table line alike.
+//   - The highlight on the selected row is taken back off the lines around
+//     it, which tview paints along with the row's cells.
+func (u *UI) tidyTable(screen tcell.Screen) {
+	if !u.borders || len(u.rows) == 0 {
+		return
+	}
+	x, y, width, height := u.grid.GetInnerRect()
+	line := tcell.StyleDefault.Foreground(tcell.ColorGray)
+	strong := tcell.StyleDefault.Foreground(tcell.ColorYellow)
+
+	// What each light character becomes on the three lines of the header
+	// box. On the line under the header, junctions keep a light stroke
+	// going down into the table.
+	header := []map[rune]rune{
+		{'─': '━', '┌': '┏', '┬': '┳', '┐': '┓'},
+		{'│': '┃'},
+		{'─': '━', '├': '┡', '┼': '╇', '┤': '┩'},
+	}
+	for row := 0; row < height; row++ {
+		// A line of the table is either a rule, made only of line
+		// characters, or a row of cells divided by vertical lines.
+		first, last := -1, -1
+		for cx := x; cx < x+width; cx++ {
+			if r, _, _, _ := screen.GetContent(cx, y+row); strings.ContainsRune(lightLines, r) {
+				if first < 0 {
+					first = cx
+				}
+				last = cx
+			}
+		}
+		if first < 0 {
+			continue // below the table
+		}
+		rule := false
+		if r, _, _, _ := screen.GetContent(first, y+row); r != '│' {
+			rule = true
+		}
+		for cx := x; cx < x+width; cx++ {
+			r, comb, _, _ := screen.GetContent(cx, y+row)
+			isLine := strings.ContainsRune(lightLines, r)
+			style := line
+			if row < len(header) {
+				if heavy, ok := header[row][r]; ok {
+					r, style = heavy, strong
+				}
+			}
+			switch {
+			case isLine && (rule || r == '│' || r == '┃'):
+				screen.SetContent(cx, y+row, r, comb, style)
+			case rule || cx < first || cx > last:
+				// Blank space beside or between the lines.
+				screen.SetContent(cx, y+row, ' ', nil, tcell.StyleDefault)
+			}
+		}
+	}
 }
 
 func (u *UI) drawDetail(now time.Time) {
@@ -465,7 +671,7 @@ func (u *UI) drawDetail(now time.Time) {
 	if v.HasPosition {
 		pos := track.FormatPosition(v.Lat, v.Lon)
 		if nm, brg, ok := u.rangeTo(v); ok {
-			pos += fmt.Sprintf("  (%.1f nm, %03.0f° %s)", nm, brg, track.CompassPoint(brg))
+			pos += fmt.Sprintf(" · %.1f nm %s", nm, track.CompassPoint(brg))
 		}
 		add(&right, "Position", pos)
 	}
@@ -487,13 +693,13 @@ func (u *UI) drawDetail(now time.Time) {
 	}
 	add(&right, "Destination", dest)
 	if sig := v.Signal; sig != nil {
-		add(&right, "Signal", fmt.Sprintf("%.0f dB over noise (%.0f dBFS), %+.0f Hz", sig.SNR, sig.Level, sig.FreqError))
+		add(&right, "Signal", fmt.Sprintf("%.0f dB over noise · %.0f dBFS · %+.0f Hz", sig.SNR, sig.Level, sig.FreqError))
 	}
-	add(&right, "Heard", fmt.Sprintf("%s msgs over %s, last %s ago (type %d, channel %c)",
-		commas(v.Messages), age(v.LastSeen.Sub(v.FirstSeen)), age(now.Sub(v.LastSeen)), v.LastType, v.Channel))
+	add(&right, "Heard", fmt.Sprintf("%s %s over %s · last type %d on %c",
+		commas(v.Messages), plural(v.Messages, "msg"), age(v.LastSeen.Sub(v.FirstSeen)), v.LastType, v.Channel))
 
 	var sb strings.Builder
-	if !u.wide() {
+	if !u.twoColumns() {
 		for _, l := range append(left, right...) {
 			sb.WriteString(l)
 			sb.WriteByte('\n')
@@ -510,7 +716,7 @@ func (u *UI) drawDetail(now time.Time) {
 				r = right[i]
 			}
 			sb.WriteString(l)
-			sb.WriteString(strings.Repeat(" ", max(2, 36-tview.TaggedStringWidth(l))))
+			sb.WriteString(strings.Repeat(" ", max(2, 34-tview.TaggedStringWidth(l))))
 			sb.WriteString(r)
 			sb.WriteByte('\n')
 		}

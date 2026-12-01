@@ -54,6 +54,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	logf := func(format string, a ...any) {
 		if display != nil {
 			display.SetStatus(fmt.Sprintf(format, a...))
+			display.Log(fmt.Sprintf(format, a...))
 		} else if !cfg.quiet {
 			fmt.Fprintf(stderr, "readais: "+format+"\n", a...)
 		}
@@ -195,6 +196,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		Clients: func() int { return sink.nmeaHub.Clients() + sink.jsonHub.Clients() },
 		Radio:   radio,
 	})
+	// The log pane shows what plain mode would have printed.
+	display.Log("receiving from " + in.name)
+	sink.onSentences = func(sentences []string) { display.Log(sentences...) }
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	received := make(chan error, 1)
@@ -204,6 +208,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			display.Stop()
 		} else if ctx.Err() == nil {
 			display.SetStatus("End of input. Press q to quit.")
+			display.Log(fmt.Sprintf("end of input: %d messages received", sink.count))
 		}
 		received <- err
 	}()
@@ -243,6 +248,8 @@ type sink struct {
 	nmeaHub    *output.Hub
 	jsonHub    *output.Hub
 	table      *track.Table // nil unless the vessel table is shown
+	// onSentences, if set, receives each message's AIVDM sentences.
+	onSentences func([]string)
 
 	encoder nmea.Encoder
 	decoder *decode.Decoder
@@ -264,6 +271,9 @@ func (s *sink) frame(f demod.Frame) {
 		text = append(text, '\r', '\n')
 	}
 	s.nmeaHub.Publish(text)
+	if s.onSentences != nil {
+		s.onSentences(sentences)
+	}
 
 	wantJSON := s.stdout != nil && s.stdoutJSON
 	if wantJSON || s.table != nil || s.jsonHub.Clients() > 0 {

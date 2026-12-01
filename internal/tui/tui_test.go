@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +27,7 @@ type harness struct {
 	cancel context.CancelFunc
 }
 
-func start(t *testing.T, home *Position) *harness { return startSized(t, home, 140, nil) }
+func start(t *testing.T, home *Position) *harness { return startSized(t, home, 150, nil) }
 
 func startSized(t *testing.T, home *Position, width int, radio func() Radio) *harness {
 	t.Helper()
@@ -136,7 +137,7 @@ func populate(h *harness) {
 func TestEmptyScreen(t *testing.T) {
 	h := start(t, nil)
 	screen := h.do(nil)
-	expect(t, screen, "readais test", "a test", "0 vessels", "Nothing heard yet", "q quit", "2 clients")
+	expect(t, screen, "readais test", "a test", "0 vessels", "Nothing heard yet", "q quit", "2 clients", " Log ")
 	if strings.Contains(screen, "Range") {
 		t.Errorf("range column shown without a home position:\n%s", screen)
 	}
@@ -165,20 +166,20 @@ func TestVesselRows(t *testing.T) {
 func TestSortCycles(t *testing.T) {
 	h := start(t, nil)
 	screen := h.do(func() { populate(h) })
-	expect(t, screen, "s sort (name)")
+	expect(t, screen, "s sort: name")
 	if !(strings.Index(screen, "ALASKAN") < strings.Index(screen, "EVER FORWARD")) {
 		t.Errorf("rows are not in name order:\n%s", screen)
 	}
 	screen = h.press(tcell.KeyRune, 's')
-	expect(t, screen, "s sort (last heard)")
+	expect(t, screen, "s sort: last heard")
 	if !(strings.Index(screen, "EVER FORWARD") < strings.Index(screen, "SF BUOY") &&
 		strings.Index(screen, "SF BUOY") < strings.Index(screen, "ALASKAN")) {
 		t.Errorf("rows are not in order of last heard:\n%s", screen)
 	}
 	screen = h.press(tcell.KeyRune, 's')
-	expect(t, screen, "s sort (messages)")
+	expect(t, screen, "s sort: messages")
 	// Range needs a home position, so the cycle skips it.
-	expect(t, h.press(tcell.KeyRune, 's'), "s sort (name)")
+	expect(t, h.press(tcell.KeyRune, 's'), "s sort: name")
 }
 
 func TestDetailPane(t *testing.T) {
@@ -187,7 +188,7 @@ func TestDetailPane(t *testing.T) {
 	screen := h.press(tcell.KeyEnter, 0)
 	t.Log("\n" + screen)
 	expect(t, screen, " EVER FORWARD ", "Call sign", "WXYZ", "9850551", "Cargo (71)", "334 × 48 m", "12.5 m",
-		"heading 203°", "ETA Dec 2 06:30 UTC", "2 msgs", "channel B")
+		"heading 203°", "ETA Dec 2 06:30 UTC", "2 msgs over 0s", "type 5 on B", "7.7 nm NW")
 
 	// Moving the selection changes whose details are shown, and the
 	// selection then follows that vessel when the order changes.
@@ -214,7 +215,7 @@ func TestSignalQuality(t *testing.T) {
 	expect(t, screen, "noise -51/-49 dBFS", "tuner +37.5 ppm")
 	expect(t, line(t, screen, "366000001"), "18 dB")
 	screen = h.press(tcell.KeyEnter, 0)
-	expect(t, screen, "18 dB over noise (-32 dBFS), +6240 Hz")
+	expect(t, screen, "18 dB over noise · -32 dBFS · +6240 Hz")
 
 	// Decoding from audio, there is nothing to say about the signal.
 	plain := start(t, nil)
@@ -226,13 +227,122 @@ func TestSignalQuality(t *testing.T) {
 	}
 }
 
+func TestLogPane(t *testing.T) {
+	h := start(t, nil)
+	h.ui.Log("receiving from a test")
+	for i := 0; i < 20; i++ {
+		h.ui.Log(fmt.Sprintf("!AIVDM,1,1,,A,message-%02d,0*00", i))
+	}
+	screen := h.do(func() { populate(h) })
+	// The pane shows the newest lines that fit, each with the time.
+	expect(t, screen, " Log ", "12:00:00 !AIVDM,1,1,,A,message-19,0*00", "message-14")
+	if strings.Contains(screen, "message-13") || strings.Contains(screen, "receiving from") {
+		t.Errorf("lines that should have scrolled away are showing:\n%s", screen)
+	}
+
+	// Side by side with the detail pane on a wide terminal: both titles
+	// are on one line.
+	screen = h.press(tcell.KeyEnter, 0)
+	expect(t, line(t, screen, "─ ALASKAN [EXPLORER] ─"), " Log ")
+	expect(t, screen, "message-19", "Tanker (80)")
+
+	// l hides the log and gives the detail pane the full width.
+	screen = h.press(tcell.KeyRune, 'l')
+	if strings.Contains(screen, " Log ") || strings.Contains(screen, "message-19") {
+		t.Errorf("log still showing after l:\n%s", screen)
+	}
+	expect(t, screen, "Tanker (80)")
+	expect(t, h.press(tcell.KeyRune, 'l'), "message-19")
+
+	// On a narrow terminal the detail pane replaces the log while open.
+	narrow := startSized(t, nil, 90, nil)
+	narrow.ui.Log("only line")
+	screen = narrow.do(func() { populate(narrow) })
+	expect(t, screen, "only line")
+	screen = narrow.press(tcell.KeyEnter, 0)
+	if strings.Contains(screen, "only line") {
+		t.Errorf("log and detail both showing on a narrow terminal:\n%s", screen)
+	}
+	expect(t, screen, "Tanker (80)")
+	expect(t, narrow.press(tcell.KeyEnter, 0), "only line")
+}
+
+func TestBordersAndShading(t *testing.T) {
+	h := start(t, nil)
+	screen := h.do(func() { populate(h) })
+	// A heavy box around the header, light lines between the rows, and
+	// junctions that join the two.
+	expect(t, screen, "┏━", "┃ MMSI", "┡━", "╇", "┩", "├─", "┼", "│ 366000001 │")
+	// b switches to the compact layout, with no lines at all.
+	screen = h.press(tcell.KeyRune, 'b')
+	// Between the header bar and the log pane, that is.
+	table := screen[strings.Index(screen, "\n"):strings.Index(screen, "┌")]
+	if strings.ContainsAny(table, "┃━│─┼") {
+		t.Errorf("lines remain after b:\n%s", screen)
+	}
+	expect(t, screen, "366000001 EVER FORWARD")
+	expect(t, h.press(tcell.KeyRune, 'b'), "┃ MMSI")
+
+	// The header and footer bars are shaded; the table is not.
+	cells, w, height := h.screen.GetContents()
+	bg := func(x, y int) tcell.Color {
+		_, c, _ := cells[y*w+x].Style.Decompose()
+		return c
+	}
+	if bg(0, 0) != barColor || bg(w-1, 0) != barColor || bg(0, height-1) != barColor || bg(w-1, height-1) != barColor {
+		t.Error("header or footer is not shaded across its full width")
+	}
+	if bg(2, 4) == barColor {
+		t.Error("the table is shaded too")
+	}
+
+	// The selected row is highlighted from its first cell to its last,
+	// but not the lines around or between its cells, nor anything else.
+	row := -1
+	for y := 0; y < height; y++ {
+		if bg(2, y) == selectColor {
+			if row >= 0 {
+				t.Fatalf("lines %d and %d are both highlighted", row, y)
+			}
+			row = y
+		}
+	}
+	if row < 0 {
+		t.Fatal("no row is highlighted")
+	}
+	for x := 0; x < w; x++ {
+		c := cells[row*w+x]
+		isLine := len(c.Runes) > 0 && strings.ContainsRune(lightLines+heavyLines, c.Runes[0])
+		if isLine && bg(x, row) == selectColor {
+			t.Fatalf("the line at column %d of the selected row is highlighted", x)
+		}
+		for _, y := range []int{row - 1, row + 1} {
+			if bg(x, y) == selectColor {
+				t.Fatalf("highlight spills onto line %d at column %d", y, x)
+			}
+		}
+	}
+	// The header's heavy lines are plain yellow, whichever row is selected.
+	for x := 0; x < w; x++ {
+		for y := 1; y <= 3; y++ {
+			c := cells[y*w+x]
+			if len(c.Runes) > 0 && strings.ContainsRune(heavyLines, c.Runes[0]) {
+				fg, back, attrs := c.Style.Decompose()
+				if fg != tcell.ColorYellow || back != tcell.ColorDefault || attrs&tcell.AttrReverse != 0 {
+					t.Fatalf("header line at %d,%d is styled %v on %v (attrs %v)", x, y, fg, back, attrs)
+				}
+			}
+		}
+	}
+}
+
 func TestNarrowTerminal(t *testing.T) {
 	h := startSized(t, &Position{Lat: 37.8, Lon: -122.4}, 72, nil)
 	screen := h.do(func() { populate(h) })
 	t.Log("\n" + screen)
 	// The essentials stay; the least important columns make room.
-	expect(t, line(t, screen, "EVER FORWARD"), "366000001", "Cargo", "nm NW", "12.3 kn", "0s")
-	for _, gone := range []string{"Destination", "Msgs", "Status"} {
+	expect(t, line(t, screen, "EVER FORWARD"), "366000001", "Cargo", "nm NW", "0s")
+	for _, gone := range []string{"Destination", "Msgs", "Status", "Speed"} {
 		if strings.Contains(screen, gone) {
 			t.Errorf("column %q should have been dropped:\n%s", gone, screen)
 		}
@@ -245,7 +355,7 @@ func TestNarrowTerminal(t *testing.T) {
 	// The detail pane stacks its two columns.
 	screen = h.press(tcell.KeyEnter, 0)
 	t.Log("\n" + screen)
-	expect(t, screen, "334 × 48 m", "heading 203°", "channel B")
+	expect(t, screen, "334 × 48 m", "heading 203°", "type 5 on B")
 }
 
 func TestExpiryAndStatus(t *testing.T) {
