@@ -213,9 +213,16 @@ func TestSignalQuality(t *testing.T) {
 		h.table.Update(h.now, 'A', 1, 366000001, pos, &decode.Signal{Level: -32.4, Noise: -50.6, SNR: 18.2, FreqError: 6240})
 	})
 	expect(t, screen, "noise -51/-49 dBFS", "tuner +37.5 ppm")
+	if strings.Contains(screen, "lost") {
+		t.Errorf("reports lost samples when there are none:\n%s", screen)
+	}
 	expect(t, line(t, screen, "366000001"), "18 dB")
 	screen = h.press(tcell.KeyEnter, 0)
 	expect(t, screen, "18 dB over noise · -32 dBFS · +6240 Hz")
+
+	// Lost samples are called out.
+	behind := startSized(t, nil, 150, func() Radio { return Radio{NoiseA: -50, NoiseB: -50, Lost: 1.26} })
+	expect(t, behind.do(nil), "lost 1.3 s")
 
 	// Decoding from audio, there is nothing to say about the signal.
 	plain := start(t, nil)

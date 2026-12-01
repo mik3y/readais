@@ -104,17 +104,13 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	logf("receiving from %s", in.name)
 
-	// Reads from a file, pipe or network connection can block for ever, so
-	// closing the input is what interrupts them. A radio always returns
-	// promptly, and librtlsdr must not be closed while a read is under way;
-	// there the loop notices the cancellation by itself.
+	// A read can block for ever, so closing the input is what interrupts
+	// it when the program is told to stop.
 	var closeOnce sync.Once
 	closeInput := func() { closeOnce.Do(func() { in.closer.Close() }) }
 	defer closeInput()
-	if !in.device {
-		stop := context.AfterFunc(ctx, closeInput)
-		defer stop()
-	}
+	stop := context.AfterFunc(ctx, closeInput)
+	defer stop()
 
 	if !in.live {
 		// A recording is decoded as fast as it can be read. Receive times
@@ -127,7 +123,16 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	receive := func(ctx context.Context) error {
 		status := time.NewTicker(statusInterval)
 		defer status.Stop()
+		lost, lostReported := 0.0, time.Time{}
 		for {
+			// Say so when samples are being lost, but not more than once
+			// every few seconds.
+			if in.lost != nil && time.Since(lostReported) > 5*time.Second {
+				if now := in.lost(); now > lost {
+					logf("lost %.2f s of samples: decoding is not keeping up with the radio (%.2f s in total)", now-lost, now)
+					lost, lostReported = now, time.Now()
+				}
+			}
 			err := in.step(sink.frame)
 			if err == io.EOF && in.flush != nil {
 				in.flush()
@@ -214,11 +219,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}()
 	uiErr := display.Run(ctx)
 	cancel()
-	if !in.device {
-		// Interrupt a read that may never return by itself. A radio's
-		// reads are short, and the receiver sees the cancellation next.
-		closeInput()
-	}
+	closeInput() // interrupt a read that may never return by itself
 	err = <-received
 	display = nil // the terminal is back; report on standard error again
 	if err != nil {
@@ -319,7 +320,9 @@ type input struct {
 	name   string
 	closer io.Closer
 	live   bool // samples arrive in real time
-	device bool // a local RTL-SDR
+	// lost reports how many seconds of samples have been discarded
+	// because they arrived faster than they were decoded. Optional.
+	lost func() float64
 	// step reads and decodes one block, calling onFrame for each message.
 	step func(onFrame func(demod.Frame)) error
 	// flush decodes whatever is still held back once the input has ended.
@@ -350,7 +353,7 @@ func openInput(cfg *config, stdin io.Reader) (*input, error) {
 		in.name, in.live = "rtl_tcp at "+cfg.rtlTCP, true
 		r, err = source.DialRTLTCP(cfg.rtlTCP, cfg.tuner)
 	default:
-		in.name, in.live, in.device = fmt.Sprintf("RTL-SDR device %d", cfg.device), true, true
+		in.name, in.live = fmt.Sprintf("RTL-SDR device %d", cfg.device), true
 		r, err = source.OpenRTLSDR(cfg.device, cfg.tuner)
 	}
 	if err != nil {
@@ -362,6 +365,10 @@ func openInput(cfg *config, stdin io.Reader) (*input, error) {
 		return nil, err
 	}
 	in.closer = r
+	if d, ok := r.(source.Dropper); ok {
+		// Two bytes per sample.
+		in.lost = func() float64 { return float64(d.Dropped()) / 2 / float64(cfg.tuner.SampleRate) }
+	}
 	rx.AFC = !cfg.noAFC
 	rx.SetRepair(!cfg.noRepair)
 	in.flush = rx.Flush
@@ -369,6 +376,9 @@ func openInput(cfg *config, stdin io.Reader) (*input, error) {
 		var state tui.Radio
 		state.TunerError, state.TunerKnown = rx.FrequencyError()
 		state.NoiseA, state.NoiseB = rx.Noise()
+		if in.lost != nil {
+			state.Lost = in.lost()
+		}
 		return state
 	}
 

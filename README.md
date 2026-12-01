@@ -69,7 +69,7 @@ In a terminal, `readais` shows a live table of the vessels it can hear:
 
 A vessel's row builds up over time, because AIS spreads what it knows over several messages: position and speed arrive every few seconds, the name, type and destination only every six minutes. A row is bold for a moment each time its vessel is heard, and grey once it has been silent for seven minutes.
 
-The header shows totals for the session and the state of the radio: the noise level on each channel, and the tuner's frequency error, which is measured from the signals and corrected automatically. The Signal column is how far each vessel's last message stood above the noise; around 10 dB is the least that decodes reliably. Watching these while adjusting `-gain` or moving the antenna shows what helps.
+The header shows totals for the session and the state of the radio: the noise level on each channel, and the tuner's frequency error, which is measured from the signals and corrected automatically. The Signal column is how far each vessel's last message stood above the noise; around 10 dB is the least that decodes reliably. Watching these while adjusting `-gain` or moving the antenna shows what helps. If the header ever shows `lost` in red, samples arrived faster than they could be decoded and some were discarded, which means the machine is overloaded.
 
 The log pane shows what `-format nmea` would have printed: each message's sentences, and status messages.
 

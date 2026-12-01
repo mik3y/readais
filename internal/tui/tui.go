@@ -37,6 +37,9 @@ type Radio struct {
 	TunerKnown bool
 	// NoiseA and NoiseB are the noise levels on the two channels in dBFS.
 	NoiseA, NoiseB float64
+	// Lost is how many seconds of samples have been discarded because
+	// they could not be decoded as fast as they arrived.
+	Lost float64
 }
 
 // Options configures a UI.
@@ -355,6 +358,9 @@ func (u *UI) drawHeader(now time.Time) {
 		if radio.TunerKnown {
 			// 1 ppm of the 162 MHz the tuner is set to is 162 Hz.
 			parts = append(parts, fmt.Sprintf("tuner %+.1f ppm", radio.TunerError/162))
+		}
+		if radio.Lost > 0 {
+			parts = append(parts, fmt.Sprintf("[red::b]lost %.1f s[-::-]", radio.Lost))
 		}
 	}
 	if u.opts.Clients != nil {
