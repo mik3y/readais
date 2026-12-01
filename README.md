@@ -1,5 +1,10 @@
 # `readais` - a program for reading AIS data
 
+[![Latest release](https://img.shields.io/github/v/release/mik3y/readais)](https://github.com/mik3y/readais/releases/latest)
+[![Tests](https://img.shields.io/github/actions/workflow/status/mik3y/readais/ci.yml?branch=main&label=tests)](https://github.com/mik3y/readais/actions/workflows/ci.yml)
+[![Go version](https://img.shields.io/github/go-mod/go-version/mik3y/readais)](go.mod)
+[![License](https://img.shields.io/github/license/mik3y/readais)](LICENSE.txt)
+
 `readais` is a program that decodes AIS data from Software Defined Radio (SDR) sources and outputs AIVDM messages.
 
 It is an alternative to the venerable `rtl_ais`, and a spiritual peer to programs like `readsb`.
