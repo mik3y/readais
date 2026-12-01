@@ -24,6 +24,8 @@ const (
 	// the two FSK tones. NRZI plus bit stuffing guarantees a transition at
 	// least every 7 bits, so 12 bits always contains both tones.
 	midWindow = 12 * samplesPerSymbol
+	// trailDelay is how far behind the newest sample slicer 2 decides.
+	trailDelay = 2 * samplesPerSymbol
 	// dedupeSamples is how long an identical frame is suppressed: one slot.
 	dedupeSamples = AudioRate * 2 / 75
 )
@@ -32,7 +34,7 @@ const (
 // The scale of the samples does not matter.
 //
 // There is no clock recovery loop. Instead every one of the five possible
-// sampling phases is decoded in parallel, with two different slicing
+// sampling phases is decoded in parallel, with three different slicing
 // thresholds, and the CRC picks the winners. Identical frames found by more
 // than one decoder are reported once.
 type Channel struct {
@@ -46,7 +48,7 @@ type Channel struct {
 	n    int                // samples processed
 	ring [midWindow]float32 // most recent filtered samples
 
-	zero, mid [samplesPerSymbol]phase
+	zero, trail, centre [samplesPerSymbol]phase
 
 	recent [4]recentFrame
 	next   int
@@ -74,7 +76,8 @@ func NewChannel() *Channel {
 	}
 	for i := range c.zero {
 		c.zero[i].OnFrame = c.frame
-		c.mid[i].OnFrame = c.frame
+		c.trail[i].OnFrame = c.frame
+		c.centre[i].OnFrame = c.frame
 	}
 	return c
 }
@@ -89,9 +92,11 @@ func (c *Channel) Process(samples []float32) {
 		// frequency, and unaffected by noise around the burst.
 		c.zero[p].push(v > 0)
 
-		// Slicer 2: threshold halfway between the extremes seen in a
-		// window centred on the sample being decided. This follows the DC
-		// shift caused by tuner frequency error.
+		// Slicers 2 and 3: threshold halfway between the extremes seen in
+		// a window of recent samples. This follows the shift in level
+		// caused by the tuner being off frequency, which moves the whole
+		// waveform up or down. The two differ in which sample of the
+		// window they decide.
 		c.ring[c.n%midWindow] = v
 		lo, hi := c.ring[0], c.ring[0]
 		for _, r := range c.ring[1:] {
@@ -101,10 +106,20 @@ func (c *Channel) Process(samples []float32) {
 				hi = r
 			}
 		}
-		// The sample half a window back; half a window is a whole number
-		// of symbols, so it is on the same phase.
-		old := c.ring[(c.n+midWindow/2)%midWindow]
-		c.mid[p].push(old > (lo+hi)/2)
+		mid := (lo + hi) / 2
+
+		// Slicer 2 decides a sample near the new end of the window, so the
+		// threshold comes almost entirely from what preceded it. That
+		// matters at the end of a burst: the transmitter switches off
+		// right after the end flag, and a window reaching past it would
+		// be measuring noise.
+		c.trail[(c.n-trailDelay+midWindow)%samplesPerSymbol].push(c.ring[(c.n-trailDelay+midWindow)%midWindow] > mid)
+
+		// Slicer 3 decides the sample in the middle of the window. Seeing
+		// both sides gives a steadier threshold for bursts that are
+		// followed by more signal, and it decodes some that slicer 2
+		// does not.
+		c.centre[p].push(c.ring[(c.n+midWindow/2)%midWindow] > mid)
 
 		c.n++
 	}

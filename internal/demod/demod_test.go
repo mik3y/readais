@@ -69,14 +69,18 @@ func TestBothChannels(t *testing.T) {
 }
 
 func TestFrequencyError(t *testing.T) {
-	// A cheap tuner can easily be several ppm off; 1 ppm is 162 Hz here.
+	// A cheap tuner can easily be many parts per million off; 1 ppm is
+	// 162 Hz here. Off-frequency signals come out of the discriminator
+	// shifted up or down, and the slicers have to follow. Each offset gets
+	// one short message and one long one, well spaced.
 	const rate = 288_000
-	for _, errHz := range []float64{-1000, -300, 300, 1000} {
+	for _, errHz := range []float64{-4000, -2500, -1000, -300, 300, 1000, 2500, 4000} {
 		t.Run(fmt.Sprint(errHz), func(t *testing.T) {
-			sig := aistest.NewSignal(rate, rate/10)
+			sig := aistest.NewSignal(rate, rate/5)
 			sig.Add(aistest.Burst{Data: msg1, Start: rate / 100, Offset: -25000 + errHz, Amplitude: 0.3})
+			sig.Add(aistest.Burst{Data: msg5, Start: rate / 10, Offset: -25000 + errHz, Amplitude: 0.3})
 			sig.AddNoise(0.01, rand.New(rand.NewSource(2)))
-			expect(t, receive(t, rate, sig.U8()), frame{'A', msg1})
+			expect(t, receive(t, rate, sig.U8()), frame{'A', msg1}, frame{'A', msg5})
 		})
 	}
 }

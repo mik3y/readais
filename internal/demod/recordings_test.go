@@ -19,11 +19,11 @@ const recordingsDir = "../../testdata/recordings"
 // drop means the decoder got worse, a rise means it got better (update the
 // number).
 var wantFrames = map[string]int{
-	"helsinki.ab.s16le-48k.raw":              391,
+	"helsinki.ab.s16le-48k.raw":              395,
 	"la-lb.x.wav":                            115,
 	"long-beach.x.wav":                       114,
-	"rtlfm-2015-04-19-p45.a.s16le-48k.raw":   18,
-	"rtlfm-2015-04-19-p45.b.s16le-48k.raw":   28,
+	"rtlfm-2015-04-19-p45.a.s16le-48k.raw":   22,
+	"rtlfm-2015-04-19-p45.b.s16le-48k.raw":   30,
 	"rtlfm-2015-04-19-p50.a.s16le-48k.raw":   22,
 	"rtlfm-2015-04-19-p50.b.s16le-48k.raw":   46,
 	"rtlfm-2018-07-15-take1.a.s16le-48k.raw": 5,

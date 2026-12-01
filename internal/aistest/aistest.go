@@ -40,11 +40,13 @@ type Burst struct {
 func (s *Signal) Add(b Burst) {
 	sps := s.Rate / baud
 
-	// A few bits of ramp-up before the preamble and buffer after the end
-	// flag, as a real transmitter has.
+	// A real transmitter takes up to eight bit periods to reach full power
+	// before the preamble, and switches off within a bit or so of the end
+	// flag. What follows a burst on the air is noise, not more signal.
 	bits := append(make([]byte, 0, 512), 0, 1, 0, 1, 0, 1, 0, 1)
 	bits = append(bits, hdlc.Encode(b.Data)...)
-	bits = append(bits, 0, 1, 0, 1)
+	bits = append(bits, 0, 1)
+	rampUp, rampDown := 4*sps, sps
 	if b.FlipBit > 0 {
 		bits[b.FlipBit] ^= 1
 	}
@@ -84,8 +86,14 @@ func (s *Signal) Add(b Burst) {
 		if idx >= len(s.Samples) {
 			break
 		}
+		amp := b.Amplitude
+		if n < rampUp {
+			amp *= float64(n) / float64(rampUp)
+		} else if left := len(nrz) - n; left < rampDown {
+			amp *= float64(left) / float64(rampDown)
+		}
 		sin, cos := math.Sincos(phase)
-		s.Samples[idx] += complex(float32(b.Amplitude*cos), float32(b.Amplitude*sin))
+		s.Samples[idx] += complex(float32(amp*cos), float32(amp*sin))
 	}
 }
 
