@@ -203,6 +203,21 @@ This downloads about 150 MB of real off-air recordings from [tpainter/pyAIS](htt
 
 Without `make`, the equivalent commands are `go test ./...` and `go test ./internal/demod -run TestRecordings -v`. The recording tests skip themselves when the files are absent.
 
+## Releasing
+
+```
+make bump               # 1.0.1 -> 1.0.2
+make bump PART=minor    # 1.0.1 -> 1.1.0
+make bump PART=major    # 1.0.1 -> 2.0.0
+make bump TO=1.4.0      # to exactly that version
+```
+
+This gives the "Current version (unreleased)" section of `CHANGELOG.md` the new version and today's date, starts a fresh unreleased section above it, writes the version to `cmd/readais/version.go` (the one place it is recorded), commits, and tags the commit `v1.0.2`. It refuses to run with uncommitted changes or with nothing listed in the changelog. Nothing is pushed; pushing the tag is what builds and publishes the release:
+
+```
+git push && git push origin v1.0.2
+```
+
 ## How it works
 
 Each stage is a small package under `internal/`, with tests that are meant to be readable as an introduction to that part of AIS.

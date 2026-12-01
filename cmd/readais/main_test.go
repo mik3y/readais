@@ -552,8 +552,25 @@ func TestRuntimeErrors(t *testing.T) {
 
 func TestVersion(t *testing.T) {
 	stdout, _, err := readais(t, nil, "-version")
-	if err != nil || stdout != "readais dev\n" {
+	if err != nil || stdout != "readais "+version+"\n" {
 		t.Errorf("got %q, %v", stdout, err)
+	}
+	// `make bump` rewrites the constant and tags the commit to match, so
+	// it has to stay a plain three-part version.
+	if !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(version) {
+		t.Errorf("version %q is not of the form 1.2.3", version)
+	}
+
+	// A build from a release's tag reports just the version; any other
+	// says what it was built from.
+	defer func(old string) { build = old }(build)
+	build = "v" + version
+	if got := versionString(); got != version {
+		t.Errorf("at the tag: got %q", got)
+	}
+	build = "v" + version + "-3-gabc1234-dirty"
+	if got := versionString(); got != version+" (build v"+version+"-3-gabc1234-dirty)" {
+		t.Errorf("past the tag: got %q", got)
 	}
 }
 

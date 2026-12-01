@@ -26,14 +26,15 @@ RECORDINGS := \
 	rtlfm-2018-07-15-take1.a.s16le-48k.raw=2018-07-15-test-161975000-p51-g30-s48k.raw \
 	rtlfm-2018-07-15-take2.a.s16le-48k.raw=2018-07-15-test-161975001-p51-g30-s48k.raw
 
-# The version reported by `readais -version`: the latest tag, plus how far
-# past it the working tree is. Release builds pass VERSION explicitly.
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-GOFLAGS_BUILD := -trimpath -ldflags "-X main.version=$(VERSION)"
+# The version lives in cmd/readais/version.go. Builds are also stamped with
+# what `git describe` says, so that one made between releases shows how far
+# past the last tag it is.
+BUILD ?= $(shell git describe --tags --always --dirty 2>/dev/null)
+GOFLAGS_BUILD := -trimpath -ldflags "-X main.build=$(BUILD)"
 
 PREFIX ?= /usr/local
 
-.PHONY: help build build-pure install test test-recordings recordings clean-recordings
+.PHONY: help build build-pure install test test-recordings recordings clean-recordings bump
 
 help: ## List the available tasks
 	@awk -F ':.*## ' '/^[a-z-]+:.*## / {printf "%-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -67,3 +68,11 @@ recordings: ## Download the sample recordings (about 150 MB) under normalized na
 
 clean-recordings: ## Delete the downloaded recordings
 	rm -rf "$(REC_DIR)"
+
+# PART is which number `make bump` raises: micro (the default), minor or
+# major. TO sets the new version outright instead, as in TO=1.0.0.
+PART ?= micro
+TO ?=
+
+bump: ## Make a release: raise the version (PART=micro|minor|major, or TO=x.y.z), update the changelog, commit and tag
+	@scripts/bump $(if $(TO),$(TO),$(PART))

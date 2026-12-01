@@ -1,0 +1,98 @@
+#!/bin/sh
+# Makes a release: raises the version, dates the changelog, commits and tags.
+#
+#   scripts/bump            1.0.1 -> 1.0.2
+#   scripts/bump minor      1.0.1 -> 1.1.0
+#   scripts/bump major      1.0.1 -> 2.0.0
+#   scripts/bump 1.4.0      to exactly that version
+#
+# Usually run as `make bump`, `make bump PART=minor` or `make bump TO=1.4.0`.
+#
+# The version is recorded in one place, cmd/readais/version.go, without a
+# "v". The tag is the same version with a "v" in front. Nothing is pushed.
+set -eu
+
+version_file=cmd/readais/version.go
+changelog=CHANGELOG.md
+unreleased='## Current version (unreleased)'
+
+die() {
+	echo "bump: $*" >&2
+	exit 1
+}
+
+cd "$(git rev-parse --show-toplevel)"
+
+current=$(sed -n 's/^const version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' "$version_file")
+[ -n "$current" ] || die "cannot find the version in $version_file"
+major=${current%%.*}
+rest=${current#*.}
+minor=${rest%%.*}
+micro=${rest#*.}
+
+case "${1:-micro}" in
+micro) new=$major.$minor.$((micro + 1)) ;;
+minor) new=$major.$((minor + 1)).0 ;;
+major) new=$((major + 1)).0.0 ;;
+*)
+	new=$1
+	echo "$new" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' ||
+		die "'$new' is not micro, minor, major or a version such as 1.2.3"
+	;;
+esac
+tag=v$new
+
+# Refuse to start from anything but a clean, sensible state: once this has
+# committed and tagged, undoing it is a nuisance.
+[ "$new" != "$current" ] || die "the version is already $current"
+[ -z "$(git status --porcelain --untracked-files=no)" ] ||
+	die "there are uncommitted changes; commit or stash them first"
+if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+	die "tag $tag already exists"
+fi
+grep -Fxq "$unreleased" "$changelog" ||
+	die "$changelog has no '$unreleased' heading"
+
+# A release with nothing in the changelog is probably a mistake. The notes
+# are whatever lies between the unreleased heading and the next one.
+notes=$(awk -v head="$unreleased" '
+	$0 == head { on = 1; next }
+	on && /^## / { exit }
+	on { print }
+' "$changelog")
+[ -n "$(printf '%s' "$notes" | tr -d '[:space:]')" ] ||
+	die "nothing is listed under '$unreleased' in $changelog"
+
+# The unreleased section becomes this release's, and a fresh, empty one
+# goes in above it.
+awk -v head="$unreleased" -v tag="$tag" -v date="$(date +%Y-%m-%d)" '
+	$0 == head {
+		print head
+		print ""
+		print "## `" tag "` (" date ")"
+		next
+	}
+	{ print }
+' "$changelog" >"$changelog.tmp"
+mv "$changelog.tmp" "$changelog"
+
+sed "s/^const version = \"$current\"\$/const version = \"$new\"/" "$version_file" >"$version_file.tmp"
+mv "$version_file.tmp" "$version_file"
+grep -Fxq "const version = \"$new\"" "$version_file" || die "failed to update $version_file"
+
+git add "$changelog" "$version_file"
+git commit -q -m "$tag"
+
+# The release commit must change those two files and nothing else. If it
+# does not, something is wrong with the repository; stop before tagging,
+# while it is still easy to look at and undo.
+changed=$(git diff-tree --no-commit-id --name-only -r HEAD | sort | tr '\n' ' ')
+expected=$(printf '%s\n%s\n' "$changelog" "$version_file" | sort | tr '\n' ' ')
+[ "$changed" = "$expected" ] ||
+	die "the release commit changed more than expected ($changed); not tagging. Undo it with: git reset --soft HEAD~1"
+
+git tag -a "$tag" -m "$tag"
+
+echo "Released $tag (was $current): committed and tagged, not pushed."
+echo "To publish it:"
+echo "    git push && git push origin $tag"

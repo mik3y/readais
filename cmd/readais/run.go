@@ -33,7 +33,7 @@ const statusInterval = time.Minute
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	cfg, err := parseFlags(args, stderr)
 	if errors.Is(err, errVersion) {
-		fmt.Fprintln(stdout, "readais", version)
+		fmt.Fprintln(stdout, "readais", versionString())
 		return nil
 	}
 	if err != nil {
