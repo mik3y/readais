@@ -1,0 +1,49 @@
+# systemd unit for running readais as a background service.
+#
+# Install:
+#   sudo install -m 755 readais /usr/local/bin/readais
+#   sudo install -m 644 contrib/readais.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now readais
+#
+# Then connect a client to see messages:
+#   nc localhost 10110
+#
+# Logs:
+#   journalctl -u readais -f
+
+[Unit]
+Description=readais AIS receiver
+Documentation=https://github.com/mik3y/readais
+After=network.target
+
+[Service]
+# Edit the options here to suit. AIVDM sentences are served on TCP port
+# 10110, the port conventionally used for NMEA, and decoded JSON on a Unix
+# socket. Add -gain, -ppm or -device as your receiver needs.
+ExecStart=/usr/local/bin/readais -daemon -listen :10110 -listen-json /run/readais/readais.sock
+Restart=on-failure
+RestartSec=5
+
+# Run as an unprivileged user that exists only while the service runs. The
+# plugdev group is what the udev rules shipped with the rtl-sdr package
+# grant access to the dongle; install that package if the service reports
+# that it cannot open the device.
+DynamicUser=yes
+SupplementaryGroups=plugdev
+RuntimeDirectory=readais
+
+# The service needs the USB device and the network, and nothing else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

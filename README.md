@@ -36,6 +36,8 @@ Then:
 make build        # or: go build -o readais ./cmd/readais
 ```
 
+`sudo make install` then copies the binary to `/usr/local/bin`.
+
 To build without `librtlsdr`, for example to decode recordings or to use a tuner on another machine through `rtl_tcp`, run `make build-pure`. That binary needs no C compiler and cross-compiles easily, but cannot open an RTL-SDR directly.
 
 ## Usage
@@ -122,6 +124,21 @@ nc localhost 10110
 ```
 
 `-daemon` does not detach from the terminal; run it under systemd or similar. A client that stops reading is disconnected once about a thousand messages are waiting for it.
+
+### Running as a service
+
+`contrib/readais.service` is a systemd unit that runs the daemon above as an unprivileged user and restarts it if it fails:
+
+```
+make build
+sudo make install
+sudo install -m 644 contrib/readais.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now readais
+journalctl -u readais -f
+```
+
+Edit the `ExecStart` line in the unit to change ports or add options such as `-gain`. If the service cannot open the dongle, install the `rtl-sdr` package, whose udev rules give the `plugdev` group access to it, and replug.
 
 ### JSON output
 
@@ -213,7 +230,7 @@ A cheap tuner can be tens of parts per million off frequency, which would put si
 * **Output formats.** AIVDM sentences are the baseline because every downstream consumer understands them. JSON gives decoded messages. A protobuf output, as found in the ADS-B world, would add a typed schema and compact encoding, and is deferred until there is a consumer that wants it.
 * **RTL-SDR access.** `readais` links `librtlsdr` directly with cgo, so that a single program does everything. Other SDRs could be added behind the same interface.
 * **Reception quality.** More sophisticated demodulators, as in AIS-catcher, decode noticeably more messages than the discriminator approach used here. The sample recordings give a benchmark to improve against.
-* **Packaging.** There are no release builds, CI or systemd unit yet.
+* **Packaging.** Pushing a `v*` tag builds release archives with GitHub Actions. Builds with RTL-SDR support link `librtlsdr` dynamically, so it must be installed where they run; there are no Debian packages or Docker images.
 
 ## License
 
