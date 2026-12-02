@@ -22,7 +22,6 @@ jobs:
           - { name: linux-amd64, runner: ubuntu-latest }
           - { name: linux-arm64, runner: ubuntu-24.04-arm }
           - { name: macos-arm64, runner: macos-latest }
-          - { name: macos-amd64, runner: macos-13 }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -51,7 +50,8 @@ jobs:
 
   # Builds without RTL-SDR support are pure Go and cross-compile freely.
   # They decode recordings and work with rtl_tcp. This is also the only
-  # build offered for 32-bit Raspberry Pi OS.
+  # build offered for 32-bit Raspberry Pi OS and Intel Macs, which have
+  # too few users to justify a scarce Intel macOS runner.
   pure:
     name: Pure Go builds
     runs-on: ubuntu-latest
@@ -72,6 +72,8 @@ jobs:
           build linux arm 7 linux-armv7
           build linux arm64 "" linux-arm64
           build linux amd64 "" linux-amd64
+          build darwin arm64 "" macos-arm64
+          build darwin amd64 "" macos-amd64
       - uses: actions/upload-artifact@v7
         with:
           name: pure
