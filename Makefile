@@ -34,7 +34,9 @@ GOFLAGS_BUILD := -trimpath -ldflags "-X main.build=$(BUILD)"
 
 PREFIX ?= /usr/local
 
-.PHONY: help build build-pure install test test-recordings recordings clean-recordings bump
+.DEFAULT_GOAL := build
+
+.PHONY: help build build-pure install test test-recordings recordings clean clean-recordings bump
 
 help: ## List the available tasks
 	@awk -F ':.*## ' '/^[a-z-]+:.*## / {printf "%-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -65,6 +67,9 @@ recordings: ## Download the sample recordings (about 150 MB) under normalized na
 		curl -sSfL -o "$$dest.part" "$(REC_URL)/$$upstream"; \
 		mv "$$dest.part" "$$dest"; \
 	done
+
+clean: ## Delete the built binary (the recordings stay; see clean-recordings)
+	rm -f readais
 
 clean-recordings: ## Delete the downloaded recordings
 	rm -rf "$(REC_DIR)"
