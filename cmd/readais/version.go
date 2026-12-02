@@ -4,7 +4,7 @@ package main
 // one about to be made. It is the single place the version is recorded, and
 // is rewritten by `make bump`, which also creates the matching git tag
 // (this value with a "v" in front).
-const version = "0.0.0"
+const version = "0.5.0"
 
 // build describes exactly what was built, as `git describe` puts it. It is
 // set by the Makefile, and is empty for a plain `go build`.
