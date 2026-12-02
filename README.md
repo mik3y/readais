@@ -9,6 +9,8 @@
 
 It is an alternative to the venerable `rtl_ais`, and a spiritual peer to programs like `readsb`.
 
+<img width="962" height="574" alt="image" src="https://github.com/user-attachments/assets/458fc41e-3e97-4ea3-92a0-652518e0da66" />
+
 ## Design goals
 
 I started this project with a few design goals.
